@@ -1,0 +1,749 @@
+"""
+TikTok Drama Downloader - fill in drama URL and episode numbers, auto-download to a folder named after the drama.
+
+Workflow:
+1. Selenium launches Chrome and intercepts /api/drama/episode/item_list/ API
+2. yt-dlp downloads the chosen episodes
+3. Two-step audio merge to fix TikTok hevc silent-video bug
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+# ---------------------------------------------------------------------------
+# Globals
+# ---------------------------------------------------------------------------
+
+APP_NAME = "TikTok Drama Downloader"
+APP_VERSION = "1.0.0"
+
+DEFAULT_PROXY = "http://127.0.0.1:7890"  # ClashX default; set to "" to disable
+
+# Chrome user-data dirs (re-uses your logged-in TikTok session)
+CHROME_USER_DATA_DIRS = {
+    "win32": Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Google/Chrome/User Data",
+    "darwin": Path.home() / "Library/Application Support/Google/Chrome",
+    "linux": Path.home() / ".config/google-chrome",
+}
+
+# Extra PATH entries to search for ffmpeg / yt-dlp
+EXTRA_PATHS = {
+    "win32": [str(Path.home() / "scoop/shims"), r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin"],
+    "darwin": ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / "miniconda3/bin")],
+    "linux": ["/usr/local/bin", "/usr/bin"],
+}
+
+TIKTOK_DRAMA_API = "https://www.tiktok.com/api/drama/episode/item_list/"
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+@dataclass
+class EpisodeInfo:
+    video_id: str
+    episode_number: int
+    duration: int = 0
+    title: str = ""
+
+
+@dataclass
+class DramaInfo:
+    drama_id: str
+    name: str
+    author: str = ""  # TikTok username (without @)
+    description: str = ""
+    total_episodes: int = 0
+    episodes: list[EpisodeInfo] = field(default_factory=list)
+
+    def get_episodes(self, episode_numbers: list[int]) -> list[EpisodeInfo]:
+        nums = set(episode_numbers)
+        return [ep for ep in self.episodes if ep.episode_number in nums]
+
+    def video_url(self, video_id: str) -> str:
+        return f"https://www.tiktok.com/@{self.author}/video/{video_id}"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def is_windows() -> bool:
+    return sys.platform.startswith("win")
+
+
+def is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
+def get_chrome_user_data_dir() -> Optional[Path]:
+    return CHROME_USER_DATA_DIRS.get(sys.platform)
+
+
+def find_executable(name: str) -> Optional[str]:
+    path = shutil.which(name)
+    if path:
+        return path
+    if is_windows():
+        candidates = [
+            Path("C:/Program Files") / name / f"{name}.exe",
+            Path("C:/Program Files (x86)") / name / f"{name}.exe",
+        ]
+        for c in candidates:
+            if c.exists():
+                return str(c)
+    return None
+
+
+def parse_episode_range(text: str, max_episodes: int = 1000) -> list[int]:
+    """
+    Parse episode expressions:
+      "1-5"        -> [1, 2, 3, 4, 5]
+      "1,3,5"      -> [1, 3, 5]
+      "1-3,5,7-9"  -> [1, 2, 3, 5, 7, 8, 9]
+      "all"        -> all (1..max_episodes)
+    """
+    text = text.strip().lower()
+    if text in ("all", "*"):
+        return list(range(1, max_episodes + 1))
+
+    episodes: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if "-" in part:
+            try:
+                start_s, end_s = part.split("-", 1)
+                start, end = int(start_s), int(end_s)
+                if start > end:
+                    start, end = end, start
+                episodes.update(range(start, end + 1))
+            except ValueError:
+                continue
+        elif part.isdigit():
+            episodes.add(int(part))
+    return sorted(episodes)
+
+
+def sanitize_filename(name: str) -> str:
+    forbidden = '<>:"/\\|?*'
+    for ch in forbidden:
+        name = name.replace(ch, "_")
+    name = name.strip(". ")
+    return (name or "untitled")[:200]
+
+
+# ---------------------------------------------------------------------------
+# Drama discovery (Selenium + JS fetch hook)
+# ---------------------------------------------------------------------------
+
+class DramaFinder:
+    """Find TikTok drama info via Selenium-driven Chrome."""
+
+    def __init__(self, log: Callable[[str], None], proxy: Optional[str] = None,
+                 headless: bool = True):
+        self.log = log
+        self.proxy = proxy
+        self.headless = headless
+
+    def find_drama(self, video_url: str) -> DramaInfo:
+        from selenium import webdriver
+        from selenium.webdriver.chrome.options import Options
+        from selenium.webdriver.chrome.service import Service
+        from webdriver_manager.chrome import ChromeDriverManager
+
+        self.log("[*] Launching Chrome ...")
+        opts = Options()
+        if self.headless:
+            opts.add_argument("--headless=new")
+        opts.add_argument("--disable-blink-features=AutomationControlled")
+        opts.add_argument("--no-sandbox")
+        opts.add_argument("--disable-setuid-sandbox")
+        opts.add_argument(
+            "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        )
+
+        user_data_dir = get_chrome_user_data_dir()
+        if user_data_dir and user_data_dir.exists():
+            opts.add_argument(f"--user-data-dir={user_data_dir}")
+            self.log(f"    Using Chrome profile: {user_data_dir}")
+        else:
+            self.log("    [WARN] No Chrome profile found; please log in to TikTok first")
+
+        if self.proxy:
+            opts.add_argument(f"--proxy-server={self.proxy}")
+            self.log(f"    Proxy: {self.proxy}")
+
+        self.log("    Preparing ChromeDriver ...")
+        driver_path = ChromeDriverManager().install()
+        service = Service(driver_path)
+
+        driver = webdriver.Chrome(service=service, options=opts)
+        try:
+            return self._impl(driver, video_url)
+        finally:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+
+    def _impl(self, driver, video_url: str) -> DramaInfo:
+        self.log(f"[*] Opening video page: {video_url}")
+        driver.set_page_load_timeout(60)
+        driver.get(video_url)
+        self.log("    Waiting for JS ...")
+        time.sleep(8)
+
+        # 1) Extract dramaID from embedded JSON
+        html = driver.page_source
+        data = self._extract_universal_data(html)
+        drama = self._parse_drama_info(data, video_url)
+        if not drama:
+            raise RuntimeError(
+                "Failed to extract dramaID. Make sure the URL is correct and "
+                "you are logged into TikTok in Chrome."
+            )
+
+        self.log(f"[OK] Drama detected: {drama.name}")
+        self.log(f"    dramaID: {drama.drama_id}  author: @{drama.author}")
+        self.log(f"    Total episodes: {drama.total_episodes}")
+
+        # 2) Inject fetch/XHR hook to capture /api/drama/episode/item_list/
+        self.log("[*] Hooking fetch to capture episode list API ...")
+        script = r"""
+        (function() {
+            window.__captured_bodies = [];
+            const origFetch = window.fetch;
+            window.fetch = function(...args) {
+                const url = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
+                const promise = origFetch.apply(this, args);
+                if (url.includes('/api/drama/episode/item_list/')) {
+                    promise.then(async (resp) => {
+                        try {
+                            const txt = await resp.clone().text();
+                            window.__captured_bodies.push(txt);
+                        } catch (e) {}
+                    }).catch(() => {});
+                }
+                return promise;
+            };
+            const origOpen = XMLHttpRequest.prototype.open;
+            const origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, url) {
+                this.__tkUrl = url;
+                return origOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function(...args) {
+                if (this.__tkUrl && this.__tkUrl.includes('/api/drama/episode/item_list/')) {
+                    this.addEventListener('load', () => {
+                        if (this.responseText) {
+                            window.__captured_bodies.push(this.responseText);
+                        }
+                    });
+                }
+                return origSend.apply(this, args);
+            };
+        })();
+        """
+        try:
+            driver.execute_script(script)
+        except Exception as e:
+            self.log(f"    [WARN] Inject failed: {e}")
+
+        # 3) Refresh to trigger API requests
+        self.log("    Reloading to trigger API ...")
+        driver.refresh()
+        time.sleep(10)
+
+        bodies = driver.execute_script("return window.__captured_bodies || [];")
+        items: list[dict] = []
+        for body in bodies:
+            try:
+                api = json.loads(body)
+                if isinstance(api, dict) and "itemList" in api:
+                    for it in api["itemList"]:
+                        if isinstance(it, dict):
+                            items.append(it)
+            except json.JSONDecodeError:
+                continue
+
+        # Dedupe by id
+        seen: set[str] = set()
+        unique: list[dict] = []
+        for it in items:
+            vid = str(it.get("id") or it.get("aweme_id") or "")
+            if vid and vid not in seen:
+                seen.add(vid)
+                unique.append(it)
+
+        self.log(f"    Captured {len(unique)} episodes")
+        for it in unique:
+            di = it.get("dramaInfo") or {}
+            drama.episodes.append(EpisodeInfo(
+                video_id=str(it.get("id")),
+                episode_number=int(di.get("episodeNumber") or 0) or (len(drama.episodes) + 1),
+                duration=int(it.get("video", {}).get("duration") or it.get("duration") or 0),
+                title=(it.get("desc") or "")[:100],
+            ))
+
+        drama.episodes.sort(key=lambda e: e.episode_number)
+        if not drama.episodes:
+            raise RuntimeError("No episodes captured. Check login state and network.")
+        return drama
+
+    @staticmethod
+    def _extract_universal_data(html: str) -> dict:
+        m = re.search(
+            r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+            html, re.S,
+        )
+        if not m:
+            m = re.search(r'<script id="SIGI_STATE"[^>]*>(.*?)</script>', html, re.S)
+        if not m:
+            return {}
+        try:
+            return json.loads(m.group(1))
+        except json.JSONDecodeError:
+            return {}
+
+    def _parse_drama_info(self, data: dict, video_url: str) -> Optional[DramaInfo]:
+        # Find dramaInfo recursively
+        def walk(obj) -> Optional[dict]:
+            if isinstance(obj, dict):
+                if "dramaInfo" in obj:
+                    di = obj["dramaInfo"]
+                    if isinstance(di, dict) and "dramaID" in di:
+                        return di
+                for v in obj.values():
+                    r = walk(v)
+                    if r:
+                        return r
+            elif isinstance(obj, list):
+                for v in obj:
+                    r = walk(v)
+                    if r:
+                        return r
+            return None
+
+        di = walk(data)
+        if not di:
+            return None
+
+        m = re.search(r"@([^/]+)/video/", video_url)
+        author = m.group(1) if m else ""
+
+        try:
+            total = int(di.get("numVideos") or 0)
+        except (ValueError, TypeError):
+            total = 0
+
+        return DramaInfo(
+            drama_id=str(di.get("dramaID")),
+            name=di.get("dramaName") or "TikTok Drama",
+            author=author,
+            description=di.get("description", ""),
+            total_episodes=total,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Episode downloader (yt-dlp + ffmpeg)
+# ---------------------------------------------------------------------------
+
+class EpisodeDownloader:
+    """Download single episodes with the hevc-silent fix."""
+
+    def __init__(self, log: Callable[[str], None], proxy: Optional[str] = None,
+                 cookies_from_browser: Optional[str] = "chrome"):
+        self.log = log
+        self.proxy = proxy
+        self.cookies_from_browser = cookies_from_browser
+        self._yt = None
+
+    @property
+    def yt(self):
+        if self._yt is None:
+            import yt_dlp
+            self._yt = yt_dlp
+        return self._yt
+
+    def download_episode(self, episode: EpisodeInfo, output_dir: Path,
+                         author: str = "") -> Optional[Path]:
+        if not author:
+            self.log("    [WARN] No author; downloads may fail")
+            return None
+
+        url = f"https://www.tiktok.com/@{author}/video/{episode.video_id}"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        tmpdir = output_dir / ".tmp"
+        tmpdir.mkdir(exist_ok=True)
+
+        try:
+            self.log(f"    [DOWN] Ep{episode.episode_number} (id={episode.video_id}, {episode.duration}s)")
+
+            formats = self._list_formats(url)
+            if not formats:
+                self.log("    [FAIL] No formats; skipping")
+                return None
+
+            # Filter out watermarked/invalid
+            valid = [f for f in formats
+                     if f.get("height") and f["height"] > 0
+                     and "watermark" not in (f.get("format_note") or "").lower()
+                     and f.get("vcodec") not in ("none", None, "")]
+            if not valid:
+                self.log("    [FAIL] No usable formats")
+                return None
+
+            valid.sort(key=lambda f: f["height"], reverse=True)
+            best = valid[0]
+            self.log(f"    Best: {best['height']}p {best.get('vcodec','?')} ({best['format_id']})")
+
+            video_tmp = tmpdir / f"{episode.video_id}_video.mp4"
+            if not self._download_one(url, best["format_id"], video_tmp):
+                self.log("    [FAIL] Video download failed")
+                return None
+
+            if self._has_audio(video_tmp):
+                self.log("    [OK] Native audio present")
+                return self._finalize(video_tmp, episode, output_dir)
+
+            # No audio -> extract audio from h264
+            self.log("    [WARN] No audio; extracting from h264 variant ...")
+            h264_fmts = [f for f in valid if "h264" in str(f.get("vcodec", ""))]
+            if not h264_fmts:
+                self.log("    [FAIL] No h264 variant to source audio")
+                return None
+
+            h264_best = max(h264_fmts, key=lambda f: f["height"])
+            audio_src = tmpdir / f"{episode.video_id}_audsrc.mp4"
+            if not self._download_one(url, h264_best["format_id"], audio_src):
+                self.log("    [FAIL] Audio source download failed")
+                return None
+
+            merged_tmp = tmpdir / f"{episode.video_id}_merged.mp4"
+            if not self._merge_audio(video_tmp, audio_src, merged_tmp):
+                self.log("    [FAIL] ffmpeg merge failed")
+                return None
+
+            if not self._has_audio(merged_tmp):
+                self.log("    [FAIL] Merged file still has no audio")
+                return None
+
+            self.log(f"    [OK] Merged: {best['height']}p + aac")
+            return self._finalize(merged_tmp, episode, output_dir)
+
+        except Exception as e:
+            self.log(f"    [ERROR] {e}")
+            return None
+        finally:
+            for f in tmpdir.glob(f"{episode.video_id}_*"):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+            try:
+                if tmpdir.exists() and not any(tmpdir.iterdir()):
+                    tmpdir.rmdir()
+            except Exception:
+                pass
+
+    def _list_formats(self, url: str) -> list[dict]:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "proxy": self.proxy,
+            "extract_flat": False,
+        }
+        if self.cookies_from_browser:
+            opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
+        try:
+            with self.yt.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                return list(info.get("formats") or []) if info else []
+        except Exception as e:
+            self.log(f"    [WARN] format-list error: {e}")
+            return []
+
+    def _download_one(self, url: str, fmt_id: str, output: Path) -> bool:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "proxy": self.proxy,
+            "format": fmt_id,
+            "outtmpl": str(output),
+            "noprogress": True,
+            "no_part": True,
+        }
+        if self.cookies_from_browser:
+            opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
+        try:
+            with self.yt.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            return output.exists() and output.stat().st_size > 0
+        except Exception as e:
+            self.log(f"    [WARN] download error: {e}")
+            return False
+
+    @staticmethod
+    def _has_audio(video: Path) -> bool:
+        ffprobe = find_executable("ffprobe")
+        if not ffprobe:
+            return True  # assume audio; user will notice silence
+        try:
+            r = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
+                 "-of", "compact=p=0:nk=0", str(video)],
+                capture_output=True, text=True, timeout=30,
+            )
+            return "audio" in r.stdout
+        except Exception:
+            return False
+
+    @staticmethod
+    def _merge_audio(video: Path, audio_src: Path, output: Path) -> bool:
+        ffmpeg = find_executable("ffmpeg")
+        if not ffmpeg:
+            return False
+        cmd = [
+            ffmpeg, "-y",
+            "-i", str(video),
+            "-i", str(audio_src),
+            "-c", "copy",
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-shortest",
+            str(output),
+        ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            return r.returncode == 0 and output.exists() and output.stat().st_size > 0
+        except Exception:
+            return False
+
+    @staticmethod
+    def _finalize(tmp: Path, episode: EpisodeInfo, output_dir: Path) -> Path:
+        title = sanitize_filename(episode.title or "Episode")
+        final_name = f"Ep{episode.episode_number} {title} [{episode.video_id}].mp4"
+        final_path = output_dir / final_name
+        shutil.move(str(tmp), str(final_path))
+        return final_path
+
+
+# ---------------------------------------------------------------------------
+# GUI (tkinter)
+# ---------------------------------------------------------------------------
+
+class DownloaderApp:
+    def __init__(self):
+        import tkinter as tk
+        from tkinter import ttk, filedialog, messagebox, scrolledtext
+
+        self.tk = tk
+        self.ttk = ttk
+        self.filedialog = filedialog
+        self.messagebox = messagebox
+        self.scrolledtext = scrolledtext
+
+        self.root = tk.Tk()
+        self.root.title(f"{APP_NAME} v{APP_VERSION}")
+        self.root.geometry("720x580")
+        self.root.minsize(600, 500)
+
+        self.log_queue: queue.Queue[str] = queue.Queue()
+        self.worker: Optional[threading.Thread] = None
+        self.is_running = False
+
+        self.var_url = tk.StringVar()
+        self.var_episodes = tk.StringVar(value="1-5")
+        self.var_proxy = tk.StringVar(value=DEFAULT_PROXY)
+        self.var_output = tk.StringVar(value=str(self._default_output_dir()))
+
+        self._build_ui()
+
+    @staticmethod
+    def _default_output_dir() -> Path:
+        if is_windows():
+            base = Path(os.environ.get("USERPROFILE", str(Path.home())))
+        else:
+            base = Path.home()
+        return base / "Downloads" / "TikTokDramas"
+
+    def _build_ui(self):
+        tk, ttk = self.tk, self.ttk
+
+        main = ttk.Frame(self.root, padding=12)
+        main.pack(fill="both", expand=True)
+
+        ttk.Label(main, text=f"[*] {APP_NAME}", font=("Helvetica", 16, "bold")).pack(anchor="w")
+        ttk.Label(
+            main,
+            text="Paste a TikTok drama URL and episode numbers. Auto-saves to a folder named after the drama.",
+            foreground="gray",
+        ).pack(anchor="w", pady=(0, 12))
+
+        form = ttk.Frame(main)
+        form.pack(fill="x")
+        form.columnconfigure(1, weight=1)
+
+        ttk.Label(form, text="Drama URL (any episode):").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.var_url).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        ttk.Label(form, text="Episodes (e.g. 1-5 or 1,3,5):").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.var_episodes).grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        ttk.Label(form, text="Proxy (empty to disable):").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.var_proxy).grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        ttk.Label(form, text="Output folder:").grid(row=3, column=0, sticky="w", pady=4)
+        out_frame = ttk.Frame(form)
+        out_frame.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+        out_frame.columnconfigure(0, weight=1)
+        ttk.Entry(out_frame, textvariable=self.var_output).grid(row=0, column=0, sticky="ew")
+        ttk.Button(out_frame, text="Browse...", command=self._browse_output).grid(row=0, column=1, padx=(4, 0))
+
+        btn_frame = ttk.Frame(main)
+        btn_frame.pack(fill="x", pady=10)
+        self.btn_start = ttk.Button(btn_frame, text="[START] Download", command=self._start)
+        self.btn_start.pack(side="left")
+        ttk.Button(btn_frame, text="Clear log", command=self._clear_log).pack(side="left", padx=(8, 0))
+        self.status = ttk.Label(btn_frame, text="Ready")
+        self.status.pack(side="right")
+
+        self.progress = ttk.Progressbar(main, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(0, 8))
+
+        log_frame = ttk.LabelFrame(main, text="Log")
+        log_frame.pack(fill="both", expand=True)
+        self.log_text = self.scrolledtext.ScrolledText(log_frame, height=15, state="disabled",
+                                                        wrap="word", font=("Consolas", 9))
+        self.log_text.pack(fill="both", expand=True, padx=4, pady=4)
+
+    def _browse_output(self):
+        d = self.filedialog.askdirectory(initialdir=self.var_output.get())
+        if d:
+            self.var_output.set(d)
+
+    def _log(self, msg: str):
+        self.log_queue.put(msg)
+        try:
+            self.root.after(50, self._drain)
+        except Exception:
+            pass
+
+    def _drain(self):
+        try:
+            while True:
+                msg = self.log_queue.get_nowait()
+                self.log_text.configure(state="normal")
+                self.log_text.insert("end", msg + "\n")
+                self.log_text.see("end")
+                self.log_text.configure(state="disabled")
+        except queue.Empty:
+            pass
+
+    def _clear_log(self):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _start(self):
+        if self.is_running:
+            self.messagebox.showwarning("Busy", "Already running")
+            return
+        url = self.var_url.get().strip()
+        if not url or "tiktok.com" not in url:
+            self.messagebox.showerror("Error", "Please paste a valid TikTok URL")
+            return
+        proxy = self.var_proxy.get().strip() or None
+        self.is_running = True
+        self.btn_start.configure(state="disabled")
+        self.status.configure(text="Working ...")
+        self.progress.start()
+        self.worker = threading.Thread(target=self._work, args=(url, proxy), daemon=True)
+        self.worker.start()
+
+    def _work(self, url: str, proxy: Optional[str]):
+        try:
+            self._log("=" * 60)
+            self._log(f"[TARGET] {url}")
+            finder = DramaFinder(self._log, proxy=proxy)
+            drama = finder.find_drama(url)
+            self._log(f"[INFO] {drama.name} - {drama.total_episodes} episodes total, {len(drama.episodes)} captured")
+
+            ep_nums = parse_episode_range(self.var_episodes.get(), drama.total_episodes or 1000)
+            if not ep_nums:
+                self._log("[FAIL] Invalid episode range")
+                return
+            self._log(f"[INFO] Requested: {ep_nums}")
+
+            selected = drama.get_episodes(ep_nums)
+            missing = sorted(set(ep_nums) - {e.episode_number for e in selected})
+            if missing:
+                self._log(f"    [WARN] Not in drama: {missing}")
+            if not selected:
+                self._log("[FAIL] Nothing to download")
+                return
+
+            output_root = Path(self.var_output.get())
+            drama_dir = output_root / sanitize_filename(drama.name)
+            drama_dir.mkdir(parents=True, exist_ok=True)
+            self._log(f"[INFO] Output: {drama_dir}")
+
+            dl = EpisodeDownloader(self._log, proxy=proxy)
+            ok_count, fail_count = 0, 0
+            for ep in selected:
+                result = dl.download_episode(ep, drama_dir, drama.author)
+                if result:
+                    ok_count += 1
+                    size_mb = result.stat().st_size // 1024 // 1024
+                    self._log(f"  [OK] Ep{ep.episode_number}: {result.name} ({size_mb}MB)")
+                else:
+                    fail_count += 1
+
+            self._log("=" * 60)
+            self._log(f"[DONE] Success: {ok_count}, Failed: {fail_count}")
+            self._log(f"[PATH] {drama_dir}")
+        except Exception as e:
+            self._log(f"[ERROR] {e}")
+            import traceback
+            self._log(traceback.format_exc())
+        finally:
+            self.is_running = False
+            try:
+                self.root.after(0, self._done)
+            except Exception:
+                pass
+
+    def _done(self):
+        self.btn_start.configure(state="normal")
+        self.status.configure(text="Done")
+        self.progress.stop()
+
+    def run(self):
+        self.root.mainloop()
+
+
+# ---------------------------------------------------------------------------
+# Entry
+# ---------------------------------------------------------------------------
+
+def main():
+    app = DownloaderApp()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

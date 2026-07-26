@@ -1,0 +1,143 @@
+# TikTok Drama Downloader
+
+GUI app for Windows / macOS / Linux. Paste a TikTok short-drama URL + episode numbers, get a folder full of MP4s named after the drama.
+
+## Features
+
+- Auto-detects the whole drama from any single episode URL
+- Lets you pick episodes via simple expressions (`1-5`, `1,3,5`, `1-3,7,9-12`, `all`)
+- Each episode saved into a folder named after the drama
+- Two-step audio merge to fix TikTok's hevc-silent-video bug
+- Headless Chrome interception (TikTok's drama episode-list API requires browser-generated X-Bogus signatures)
+
+## Requirements (on the user's machine)
+
+| Need | Why | Where to get it |
+|------|-----|-----------------|
+| Google Chrome | Login session + API signatures | https://google.com/chrome |
+| ffmpeg / ffprobe | Audio merging | https://www.gyan.dev/ffmpeg/builds/ (extract, add `bin\` to PATH) |
+| Internet | Downloading | - |
+
+Chinese users also need a proxy at `127.0.0.1:7890` (ClashX default). Others can leave the proxy field blank.
+
+## Quick start (Windows, two options)
+
+### Option A: Just run it (no build needed)
+
+```
+git clone <this repo>
+cd tiktok-drama-downloader
+python -m pip install -r requirements.txt
+python downloader.py
+```
+
+### Option B: Build a standalone .exe
+
+Double-click `build.bat`. The first run downloads:
+- `requirements.txt` packages (~50MB)
+- PyInstaller (~30MB)
+- ChromeDriver (~10MB, on first launch of the .exe)
+
+Result: `dist\TikTokDramaDownloader.exe` (single file, ~120MB).
+
+You can copy that one .exe anywhere — to a USB stick, to other Windows machines, etc. Recipients only need Chrome + ffmpeg installed.
+
+### Option C: Auto-build via GitHub Actions (no Windows machine needed)
+
+A workflow file is included at `.github/workflows/build-windows.yml`. Push the repo to GitHub and the EXE builds itself in the cloud.
+
+**Three ways it triggers:**
+
+| Trigger | What happens |
+|---------|-------------|
+| Push to `main` | Builds EXE → uploads as a downloadable **artifact** (30-day retention) |
+| Push a tag like `v1.0.0` | Builds EXE → creates a **draft GitHub Release** with the EXE attached |
+| Manual: Actions tab → "Run workflow" | Same as push to main |
+
+**Getting your EXE:**
+
+1. Push code to GitHub.
+2. Go to **Actions** tab → click the latest run → scroll to **Artifacts** → download `TikTokDramaDownloader-windows`.
+
+   For releases: go to **Releases** → the draft is there → publish it to make it public.
+
+**Releasing a new version:**
+
+```bash
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+GitHub Actions builds the EXE and creates a draft release at that tag. Review and publish.
+
+## Build size note
+
+PyInstaller `--onefile` bundles Python + all imports into a single .exe that extracts to a temp folder on launch (~3s delay). Expect 100-150MB. Drop `--onefile` from `build.bat` for a faster-launch but multi-file build.
+
+## Usage walk-through
+
+1. Open Chrome, log in to TikTok (session is shared with the app).
+2. Run `TikTokDramaDownloader.exe` (or `python downloader.py`).
+3. Paste a TikTok URL like:
+   ```
+   https://www.tiktok.com/@drama_account/video/7123456789012345678?lang=en
+   ```
+4. Episode field examples:
+   - `1-5` — first through fifth
+   - `1,3,5` — first, third, fifth
+   - `1-3,7,9-12` — mixed ranges and singles
+   - `all` — every episode
+5. Leave the proxy as `http://127.0.0.1:7890` if you're in China. Set blank elsewhere.
+6. Pick an output folder (default: `Downloads\TikTokDramas`).
+7. Click **Download**. A `My Drama Name\` folder appears inside the output folder, with one MP4 per episode.
+
+## How it works
+
+```
+GUI -> Selenium launches Chrome (uses your Chrome profile: TikTok session)
+     -> visits the drama URL
+     -> reads dramaInfo embedded JSON to get dramaID and drama name
+     -> reloads the page; a fetch/XHR hook captures /api/drama/episode/item_list/ response
+     -> parses all episode IDs + durations
+
+then for each requested episode:
+     yt-dlp -J (gets format list JSON)
+     pick highest-resolution non-watermarked format
+     download video
+     ffprobe -> no audio? also download best h264 variant, ffmpeg merge audio track
+
+final MP4 -> <output>\<drama name>\Ep<N> <title> [<video_id>].mp4
+```
+
+## Headless Chrome requirement
+
+The app launches Chrome with `--headless=new`. This still reuses your Chrome profile (cookies, login). Before first run, **close all Chrome windows** so the Selenium-launched Chrome doesn't conflict on the profile lock.
+
+If headless gives you trouble (some TikTok variants block headless), edit `downloader.py` line `headless: bool = True` to `False` to run with a visible Chrome.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---------|-----|
+| "无法从页面提取 dramaID" | Log in to TikTok in Chrome (session is needed), then retry |
+| "No episodes captured" | Some TikTok variants block headless. Set `headless=False` in code |
+| All downloads fail with auth errors | Chrome cookies stale — log in again and close all Chrome windows |
+| `ffmpeg` / `ffprobe` not found warning | Install ffmpeg and add to PATH |
+| `.exe` launch is slow | Normal — `--onefile` extracts ~120MB to temp folder each launch. Drop `--onefile` from build.bat for instant launch |
+| On first launch, ChromeDriver download fails | The .exe needs internet on first run. After that it's cached. Alternatively, run as Python script — webdriver-manager behaves better |
+
+## File layout
+
+```
+tiktok-drama-downloader/
++-- downloader.py          Main GUI script (cross-platform)
++-- requirements.txt       Python dependencies
++-- build.bat              Windows .exe builder (PyInstaller)
++-- .github/workflows/
+|   +-- build-windows.yml  GitHub Actions: auto-build EXE in the cloud
++-- README.md              This file
+```
+
+## Legal note
+
+Only download content you have the right to download. TikTok short dramas are copyrighted; respect the creators.
