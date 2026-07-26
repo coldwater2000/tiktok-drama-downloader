@@ -9,57 +9,60 @@ GUI app for Windows / macOS / Linux. Paste a TikTok short-drama URL + episode nu
 - Each episode saved into a folder named after the drama
 - Two-step audio merge to fix TikTok's hevc-silent-video bug
 - Headless Chrome interception (TikTok's drama episode-list API requires browser-generated X-Bogus signatures)
+- Cross-platform: Windows (.exe) and macOS (.app) builds via GitHub Actions
 
 ## Requirements (on the user's machine)
 
-| Need | Why | Where to get it |
-|------|-----|-----------------|
-| Google Chrome | Login session + API signatures | https://google.com/chrome |
-| ffmpeg / ffprobe | Audio merging | https://www.gyan.dev/ffmpeg/builds/ (extract, add `bin\` to PATH) |
-| Internet | Downloading | - |
+| Need | Why | Windows | macOS |
+|------|-----|---------|-------|
+| Google Chrome | Login session + API signatures | https://google.com/chrome | https://google.com/chrome |
+| ffmpeg / ffprobe | Audio merging | https://www.gyan.dev/ffmpeg/builds/ (add `bin\` to PATH) | `brew install ffmpeg` |
+| Internet | Downloading | - | - |
 
 Chinese users also need a proxy at `127.0.0.1:7890` (ClashX default). Others can leave the proxy field blank.
 
-## Quick start (Windows, two options)
+## Quick start
 
-### Option A: Just run it (no build needed)
+### Option A: Run from source (any OS)
 
-```
-git clone <this repo>
+```bash
+git clone https://github.com/coldwater2000/tiktok-drama-downloader.git
 cd tiktok-drama-downloader
 python -m pip install -r requirements.txt
 python downloader.py
 ```
 
-### Option B: Build a standalone .exe
+### Option B: Build a standalone app locally
 
-Double-click `build.bat`. The first run downloads:
-- `requirements.txt` packages (~50MB)
-- PyInstaller (~30MB)
-- ChromeDriver (~10MB, on first launch of the .exe)
+**Windows** — double-click `build.bat`:
+- Produces `dist\TikTokDramaDownloader.exe` (~120MB single file)
 
-Result: `dist\TikTokDramaDownloader.exe` (single file, ~120MB).
+**macOS** — run `build_mac.sh`:
+```bash
+chmod +x build_mac.sh
+./build_mac.sh
+```
+- Produces `dist/TikTokDramaDownloader.app` + `dist/TikTokDramaDownloader-macos.zip`
 
-You can copy that one .exe anywhere — to a USB stick, to other Windows machines, etc. Recipients only need Chrome + ffmpeg installed.
+### Option C: Auto-build via GitHub Actions (no local build needed)
 
-### Option C: Auto-build via GitHub Actions (no Windows machine needed)
+A workflow is included at `.github/workflows/build.yml`. Push to GitHub and **both Windows and macOS builds happen automatically in the cloud**.
 
-A workflow file is included at `.github/workflows/build-windows.yml`. Push the repo to GitHub and the EXE builds itself in the cloud.
-
-**Three ways it triggers:**
+**Triggers:**
 
 | Trigger | What happens |
 |---------|-------------|
-| Push to `main` | Builds EXE → uploads as a downloadable **artifact** (30-day retention) |
-| Push a tag like `v1.0.0` | Builds EXE → creates a **draft GitHub Release** with the EXE attached |
+| Push to `main` | Builds both platforms → uploads as downloadable **artifacts** (30-day retention) |
+| Push a tag like `v1.0.0` | Builds both → creates a **draft GitHub Release** with both binaries attached |
 | Manual: Actions tab → "Run workflow" | Same as push to main |
 
-**Getting your EXE:**
+**Downloading builds:**
 
-1. Push code to GitHub.
-2. Go to **Actions** tab → click the latest run → scroll to **Artifacts** → download `TikTokDramaDownloader-windows`.
+1. Go to **Actions** tab → click the latest run → scroll to **Artifacts**:
+   - `TikTokDramaDownloader-windows` — the .exe
+   - `TikTokDramaDownloader-macos` — the .app.zip
 
-   For releases: go to **Releases** → the draft is there → publish it to make it public.
+   For releases: go to **Releases** → the draft has both files → publish to make them public.
 
 **Releasing a new version:**
 
@@ -68,16 +71,16 @@ git tag v1.1.0
 git push origin v1.1.0
 ```
 
-GitHub Actions builds the EXE and creates a draft release at that tag. Review and publish.
+GitHub Actions builds both platforms and creates a draft release. Review and publish.
 
 ## Build size note
 
-PyInstaller `--onefile` bundles Python + all imports into a single .exe that extracts to a temp folder on launch (~3s delay). Expect 100-150MB. Drop `--onefile` from `build.bat` for a faster-launch but multi-file build.
+PyInstaller `--onefile` bundles Python + all imports into a single file that extracts to a temp folder on launch (~3s delay). Expect 100-150MB (Windows) / 80-120MB (macOS). Drop `--onefile` for a faster-launch but multi-file build.
 
 ## Usage walk-through
 
 1. Open Chrome, log in to TikTok (session is shared with the app).
-2. Run `TikTokDramaDownloader.exe` (or `python downloader.py`).
+2. Run `TikTokDramaDownloader.exe` (Windows) or `TikTokDramaDownloader.app` (macOS).
 3. Paste a TikTok URL like:
    ```
    https://www.tiktok.com/@drama_account/video/7123456789012345678?lang=en
@@ -88,8 +91,8 @@ PyInstaller `--onefile` bundles Python + all imports into a single .exe that ext
    - `1-3,7,9-12` — mixed ranges and singles
    - `all` — every episode
 5. Leave the proxy as `http://127.0.0.1:7890` if you're in China. Set blank elsewhere.
-6. Pick an output folder (default: `Downloads\TikTokDramas`).
-7. Click **Download**. A `My Drama Name\` folder appears inside the output folder, with one MP4 per episode.
+6. Pick an output folder.
+7. Click **Download**. A folder named after the drama appears, with one MP4 per episode.
 
 ## How it works
 
@@ -106,7 +109,7 @@ then for each requested episode:
      download video
      ffprobe -> no audio? also download best h264 variant, ffmpeg merge audio track
 
-final MP4 -> <output>\<drama name>\Ep<N> <title> [<video_id>].mp4
+final MP4 -> <output>/<drama name>/Ep<N> <title> [<video_id>].mp4
 ```
 
 ## Headless Chrome requirement
@@ -122,9 +125,11 @@ If headless gives you trouble (some TikTok variants block headless), edit `downl
 | "无法从页面提取 dramaID" | Log in to TikTok in Chrome (session is needed), then retry |
 | "No episodes captured" | Some TikTok variants block headless. Set `headless=False` in code |
 | All downloads fail with auth errors | Chrome cookies stale — log in again and close all Chrome windows |
-| `ffmpeg` / `ffprobe` not found warning | Install ffmpeg and add to PATH |
-| `.exe` launch is slow | Normal — `--onefile` extracts ~120MB to temp folder each launch. Drop `--onefile` from build.bat for instant launch |
-| On first launch, ChromeDriver download fails | The .exe needs internet on first run. After that it's cached. Alternatively, run as Python script — webdriver-manager behaves better |
+| `ffmpeg` / `ffprobe` not found | Install ffmpeg (Windows: add to PATH / macOS: `brew install ffmpeg`) |
+| `.exe` / `.app` launch is slow | Normal — `--onefile` extracts to temp folder each launch. Drop `--onefile` for instant launch |
+| ChromeDriver download fails on first launch | The app needs internet on first run. After that it's cached. Alternatively, run as Python script |
+| macOS: "TikTokDramaDownloader.app is damaged" | This is Gatekeeper quarantine. Run: `xattr -cr /path/to/TikTokDramaDownloader.app` |
+| macOS: "unidentified developer" warning | Right-click the .app → **Open** → **Open anyway**. Or `xattr -cr` as above |
 
 ## File layout
 
@@ -133,8 +138,9 @@ tiktok-drama-downloader/
 +-- downloader.py          Main GUI script (cross-platform)
 +-- requirements.txt       Python dependencies
 +-- build.bat              Windows .exe builder (PyInstaller)
++-- build_mac.sh           macOS .app builder (PyInstaller)
 +-- .github/workflows/
-|   +-- build-windows.yml  GitHub Actions: auto-build EXE in the cloud
+|   +-- build.yml          GitHub Actions: auto-build Windows + macOS
 +-- README.md              This file
 ```
 

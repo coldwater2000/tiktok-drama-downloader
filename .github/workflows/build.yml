@@ -1,0 +1,104 @@
+name: Build App
+
+# Triggers:
+#   1. Push a tag like v1.0.0 → build both platforms + auto-publish a GitHub Release (draft)
+#   2. Manual "Run workflow" button in the Actions tab
+#   3. Push to main → build both platforms + upload artifacts
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: TikTokDramaDownloader-windows
+            asset_path: dist/TikTokDramaDownloader.exe
+          - os: macos-latest
+            artifact_name: TikTokDramaDownloader-macos
+            asset_path: dist/TikTokDramaDownloader-macos.zip
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies + PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build EXE (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pyinstaller `
+            --noconfirm `
+            --onefile `
+            --windowed `
+            --name "TikTokDramaDownloader" `
+            --collect-all yt_dlp `
+            downloader.py
+
+          if (-not (Test-Path "dist/TikTokDramaDownloader.exe")) {
+            Write-Error "Build failed: dist/TikTokDramaDownloader.exe not found"
+            exit 1
+          }
+          $size = (Get-Item "dist/TikTokDramaDownloader.exe").Length / 1MB
+          Write-Host "EXE size: $([math]::Round($size,1)) MB"
+
+      - name: Build .app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller \
+            --noconfirm \
+            --onefile \
+            --windowed \
+            --name "TikTokDramaDownloader" \
+            --collect-all yt_dlp \
+            downloader.py
+
+          if [ ! -d "dist/TikTokDramaDownloader.app" ]; then
+            echo "Build failed: dist/TikTokDramaDownloader.app not found"
+            exit 1
+          fi
+
+          # Zip the .app bundle for distribution
+          cd dist && zip -r -y TikTokDramaDownloader-macos.zip TikTokDramaDownloader.app && cd ..
+
+          size=$(du -h dist/TikTokDramaDownloader-macos.zip | cut -f1)
+          echo "ZIP size: $size"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.asset_path }}
+          retention-days: 30
+
+      - name: Publish GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset_path }}
+          draft: true
+          generate_release_notes: true
+          name: ${{ github.ref_name }}
