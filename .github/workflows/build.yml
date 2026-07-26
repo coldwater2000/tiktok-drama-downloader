@@ -1,9 +1,9 @@
 name: Build App
 
 # Triggers:
-#   1. Push a tag like v1.0.0 → build both platforms + auto-publish a GitHub Release (draft)
+#   1. Push a tag like v1.0.0 → build all platforms + auto-publish a GitHub Release (draft)
 #   2. Manual "Run workflow" button in the Actions tab
-#   3. Push to main → build both platforms + upload artifacts
+#   3. Push to main → build all platforms + upload artifacts
 on:
   push:
     branches:
@@ -24,9 +24,12 @@ jobs:
           - os: windows-latest
             artifact_name: TikTokDramaDownloader-windows
             asset_path: dist/TikTokDramaDownloader.exe
-          - os: macos-latest
-            artifact_name: TikTokDramaDownloader-macos
-            asset_path: dist/TikTokDramaDownloader-macos.zip
+          - os: macos-13
+            artifact_name: TikTokDramaDownloader-macos-intel
+            asset_path: dist/TikTokDramaDownloader-macos-intel.zip
+          - os: macos-14
+            artifact_name: TikTokDramaDownloader-macos-arm
+            asset_path: dist/TikTokDramaDownloader-macos-arm.zip
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -45,6 +48,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pyinstaller
+
+      - name: Detect architecture (macOS)
+        if: runner.os == 'macOS'
+        id: arch
+        run: |
+          ARCH=$(uname -m)
+          echo "arch=$ARCH" >> $GITHUB_OUTPUT
+          echo "Detected architecture: $ARCH"
 
       - name: Build EXE (Windows)
         if: runner.os == 'Windows'
@@ -68,6 +79,14 @@ jobs:
       - name: Build .app (macOS)
         if: runner.os == 'macOS'
         run: |
+          # Determine output name based on architecture
+          if [ "${{ steps.arch.outputs.arch }}" = "arm64" ]; then
+            APP_NAME="TikTokDramaDownloader-macos-arm"
+          else
+            APP_NAME="TikTokDramaDownloader-macos-intel"
+          fi
+
+          # Build with architecture-specific name to avoid PyInstaller cache collisions
           pyinstaller \
             --noconfirm \
             --onefile \
@@ -81,11 +100,12 @@ jobs:
             exit 1
           fi
 
-          # Zip the .app bundle for distribution
-          cd dist && zip -r -y TikTokDramaDownloader-macos.zip TikTokDramaDownloader.app && cd ..
+          # Rename .app to include arch suffix, then zip
+          mv dist/TikTokDramaDownloader.app "dist/${APP_NAME}.app"
+          cd dist && zip -r -y "${APP_NAME}.zip" "${APP_NAME}.app" && cd ..
 
-          size=$(du -h dist/TikTokDramaDownloader-macos.zip | cut -f1)
-          echo "ZIP size: $size"
+          size=$(du -h "dist/${APP_NAME}.zip" | cut -f1)
+          echo "Built ${APP_NAME}.zip ($size) for ${{ steps.arch.outputs.arch }}"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

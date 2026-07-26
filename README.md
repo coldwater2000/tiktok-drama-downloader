@@ -52,17 +52,18 @@ A workflow is included at `.github/workflows/build.yml`. Push to GitHub and **bo
 
 | Trigger | What happens |
 |---------|-------------|
-| Push to `main` | Builds both platforms → uploads as downloadable **artifacts** (30-day retention) |
-| Push a tag like `v1.0.0` | Builds both → creates a **draft GitHub Release** with both binaries attached |
+| Push to `main` | Builds all three targets → uploads as downloadable **artifacts** (30-day retention) |
+| Push a tag like `v1.0.0` | Builds all → creates a **draft GitHub Release** with all binaries attached |
 | Manual: Actions tab → "Run workflow" | Same as push to main |
 
 **Downloading builds:**
 
 1. Go to **Actions** tab → click the latest run → scroll to **Artifacts**:
-   - `TikTokDramaDownloader-windows` — the .exe
-   - `TikTokDramaDownloader-macos` — the .app.zip
+   - `TikTokDramaDownloader-windows` — Windows .exe
+   - `TikTokDramaDownloader-macos-arm` — macOS Apple Silicon (M1/M2/M3/M4)
+   - `TikTokDramaDownloader-macos-intel` — macOS Intel (x86_64)
 
-   For releases: go to **Releases** → the draft has both files → publish to make them public.
+   For releases: go to **Releases** → the draft has all files → publish to make them public.
 
 **Releasing a new version:**
 
@@ -71,7 +72,7 @@ git tag v1.1.0
 git push origin v1.1.0
 ```
 
-GitHub Actions builds both platforms and creates a draft release. Review and publish.
+GitHub Actions builds all three targets and creates a draft release. Review and publish.
 
 ## Build size note
 
@@ -140,7 +141,7 @@ tiktok-drama-downloader/
 +-- build.bat              Windows .exe builder (PyInstaller)
 +-- build_mac.sh           macOS .app builder (PyInstaller)
 +-- .github/workflows/
-|   +-- build.yml          GitHub Actions: auto-build Windows + macOS
+|   +-- build.yml          GitHub Actions: auto-build Windows + macOS (Intel & ARM)
 +-- README.md              This file
 ```
 
