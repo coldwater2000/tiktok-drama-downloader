@@ -30,12 +30,16 @@ APP_VERSION = "1.0.0"
 
 DEFAULT_PROXY = "http://127.0.0.1:7890"  # ClashX default; set to "" to disable
 
-# Chrome user-data dirs (re-uses your logged-in TikTok session)
+# Chrome user-data dirs (re-uses your logged-in TikTok session when Chrome is NOT running)
 CHROME_USER_DATA_DIRS = {
     "win32": Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Google/Chrome/User Data",
     "darwin": Path.home() / "Library/Application Support/Google/Chrome",
     "linux": Path.home() / ".config/google-chrome",
 }
+
+# Dedicated Chrome profile used when the user's main Chrome is running
+# (avoids "DevToolsActivePort file doesn't exist" caused by SingletonLock conflict)
+DEDICATED_CHROME_DIR = Path.home() / ".tiktok-drama-downloader" / "chrome-data"
 
 # Extra PATH entries to search for ffmpeg / yt-dlp
 EXTRA_PATHS = {
@@ -89,7 +93,43 @@ def is_macos() -> bool:
 
 
 def get_chrome_user_data_dir() -> Optional[Path]:
+    """Return the user's main Chrome profile dir (may be None if not found)."""
     return CHROME_USER_DATA_DIRS.get(sys.platform)
+
+
+def is_chrome_running() -> bool:
+    """Check if Chrome is currently running (would lock the profile dir)."""
+    try:
+        if is_macos():
+            r = subprocess.run(["pgrep", "-x", "Google Chrome"],
+                               capture_output=True, timeout=5)
+            return r.returncode == 0
+        elif is_windows():
+            r = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq chrome.exe", "/NH"],
+                capture_output=True, text=True, timeout=5)
+            return "chrome.exe" in r.stdout.lower()
+        else:
+            r = subprocess.run(["pgrep", "-x", "chrome", "-o"],
+                               capture_output=True, timeout=5)
+            return r.returncode == 0
+    except Exception:
+        return False
+
+
+def resolve_chrome_user_data_dir() -> tuple[Optional[Path], bool]:
+    """Decide which Chrome user-data-dir to use.
+
+    Returns (path, is_user_profile):
+      - If Chrome is NOT running: use the user's main profile (has TikTok login).
+      - If Chrome IS running: use a dedicated dir to avoid SingletonLock conflict.
+        (The dedicated dir won't have TikTok login, but Chrome will still launch.)
+    """
+    user_dir = get_chrome_user_data_dir()
+    if user_dir and user_dir.exists() and not is_chrome_running():
+        return user_dir, True
+    DEDICATED_CHROME_DIR.mkdir(parents=True, exist_ok=True)
+    return DEDICATED_CHROME_DIR, False
 
 
 def find_executable(name: str) -> Optional[str]:
@@ -162,42 +202,86 @@ class DramaFinder:
         from selenium.webdriver.chrome.options import Options
         from selenium.webdriver.chrome.service import Service
         from webdriver_manager.chrome import ChromeDriverManager
+        from selenium.common.exceptions import SessionNotCreatedException
 
         self.log("[*] Launching Chrome ...")
+
+        user_data_dir, is_user_profile = resolve_chrome_user_data_dir()
+        if user_data_dir:
+            if not is_user_profile:
+                self.log(f"    Chrome is running — using dedicated profile: {user_data_dir}")
+                self.log("    [WARN] No TikTok login in dedicated profile.")
+                self.log("           If episodes fail to load, close Chrome and retry.")
+            else:
+                self.log(f"    Using Chrome profile: {user_data_dir}")
+        else:
+            self.log("    [WARN] No Chrome profile found; please log in to TikTok first")
+
+        self.log("    Preparing ChromeDriver ...")
+        driver_path = ChromeDriverManager().install()
+
+        # Try up to 3 times: Chrome sometimes fails to start on first attempt
+        last_err = None
+        for attempt in range(3):
+            opts = self._build_chrome_options(user_data_dir)
+            service = Service(driver_path)
+            try:
+                driver = webdriver.Chrome(service=service, options=opts)
+                try:
+                    return self._impl(driver, video_url)
+                finally:
+                    try:
+                        driver.quit()
+                    except Exception:
+                        pass
+            except SessionNotCreatedException as e:
+                last_err = e
+                self.log(f"    [Retry {attempt+1}/3] Chrome start failed: {str(e)[:80]}")
+                # On retry, fall back to dedicated dir to avoid profile lock
+                if is_user_profile:
+                    user_data_dir = DEDICATED_CHROME_DIR
+                    user_data_dir.mkdir(parents=True, exist_ok=True)
+                    is_user_profile = False
+                    self.log("    Switching to dedicated profile (Chrome may be locking the profile)")
+                time.sleep(2)
+            except Exception as e:
+                last_err = e
+                self.log(f"    [Retry {attempt+1}/3] Error: {str(e)[:80]}")
+                time.sleep(2)
+
+        raise RuntimeError(
+            f"Failed to launch Chrome after 3 attempts.\n"
+            f"Last error: {last_err}\n\n"
+            f"Try these fixes:\n"
+            f"  1. Close all Chrome windows and retry\n"
+            f"  2. Make sure Chrome is installed\n"
+            f"  3. Check your proxy settings"
+        )
+
+    def _build_chrome_options(self, user_data_dir: Optional[Path]):
+        from selenium.webdriver.chrome.options import Options
         opts = Options()
         if self.headless:
             opts.add_argument("--headless=new")
         opts.add_argument("--disable-blink-features=AutomationControlled")
         opts.add_argument("--no-sandbox")
         opts.add_argument("--disable-setuid-sandbox")
+        opts.add_argument("--disable-dev-shm-usage")
+        opts.add_argument("--disable-gpu")
+        opts.add_argument("--no-first-run")
+        opts.add_argument("--no-default-browser-check")
+        opts.add_argument("--disable-extensions")
+        opts.add_argument("--disable-popup-blocking")
+        opts.add_argument("--remote-debugging-port=0")
         opts.add_argument(
             "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         )
-
-        user_data_dir = get_chrome_user_data_dir()
-        if user_data_dir and user_data_dir.exists():
+        if user_data_dir:
             opts.add_argument(f"--user-data-dir={user_data_dir}")
-            self.log(f"    Using Chrome profile: {user_data_dir}")
-        else:
-            self.log("    [WARN] No Chrome profile found; please log in to TikTok first")
-
         if self.proxy:
             opts.add_argument(f"--proxy-server={self.proxy}")
-            self.log(f"    Proxy: {self.proxy}")
-
-        self.log("    Preparing ChromeDriver ...")
-        driver_path = ChromeDriverManager().install()
-        service = Service(driver_path)
-
-        driver = webdriver.Chrome(service=service, options=opts)
-        try:
-            return self._impl(driver, video_url)
-        finally:
-            try:
-                driver.quit()
-            except Exception:
-                pass
+        return opts
 
     def _impl(self, driver, video_url: str) -> DramaInfo:
         self.log(f"[*] Opening video page: {video_url}")
