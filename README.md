@@ -1,5 +1,7 @@
 # TikTok Drama Downloader
 
+[中文说明](README_CN.md)
+
 GUI app for Windows / macOS / Linux. Paste a TikTok short-drama URL + episode numbers, get a folder full of MP4s named after the drama.
 
 ## Features
