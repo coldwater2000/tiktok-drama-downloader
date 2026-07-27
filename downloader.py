@@ -117,19 +117,81 @@ def is_chrome_running() -> bool:
         return False
 
 
-def resolve_chrome_user_data_dir() -> tuple[Optional[Path], bool]:
+def copy_chrome_cookies_to_dedicated(dedicated_dir: Path) -> bool:
+    """Copy cookies from the user's Chrome profile to the dedicated profile.
+
+    When Chrome is running we can't reuse the user's profile dir (SingletonLock),
+    but we CAN copy their Cookies database to our dedicated dir. Chrome's cookie
+    encryption key lives in the OS keychain (macOS) or DPAPI (Windows), not in
+    the profile dir, so the copied cookies remain decryptable.
+
+    Returns True if cookies were successfully copied.
+    """
+    user_dir = get_chrome_user_data_dir()
+    if not user_dir or not user_dir.exists():
+        return False
+
+    copied = False
+
+    # 1. Copy Local State (contains os_crypt encryption config)
+    local_state_src = user_dir / "Local State"
+    if local_state_src.exists():
+        try:
+            shutil.copy2(local_state_src, dedicated_dir / "Local State")
+        except Exception:
+            pass
+
+    # 2. Find and copy the Cookies file
+    #    Chrome 114+: Default/Network/Cookies
+    #    Chrome <114: Default/Cookies
+    #    Also check "Profile 1", etc. for multi-profile users
+    candidate_profiles = ["Default", "Profile 1", "Profile 2", "Profile 3"]
+    cookie_rel_paths = ["Network/Cookies", "Cookies"]  # Chrome 114+ first
+
+    for profile_name in candidate_profiles:
+        profile_dir = user_dir / profile_name
+        if not profile_dir.exists():
+            continue
+        for rel in cookie_rel_paths:
+            cookie_src = profile_dir / rel
+            if not cookie_src.exists():
+                continue
+            cookie_dst = dedicated_dir / profile_name / rel
+            cookie_dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(cookie_src, cookie_dst)
+                # Also copy SQLite sidecar files (-wal, -shm, -journal)
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = cookie_src.with_name(cookie_src.name + suffix)
+                    if sidecar.exists():
+                        shutil.copy2(
+                            sidecar,
+                            cookie_dst.with_name(cookie_dst.name + suffix),
+                        )
+                copied = True
+                break
+            except Exception:
+                continue
+        if copied:
+            break
+
+    return copied
+
+
+def resolve_chrome_user_data_dir() -> tuple[Optional[Path], bool, bool]:
     """Decide which Chrome user-data-dir to use.
 
-    Returns (path, is_user_profile):
+    Returns (path, is_user_profile, cookies_copied):
       - If Chrome is NOT running: use the user's main profile (has TikTok login).
-      - If Chrome IS running: use a dedicated dir to avoid SingletonLock conflict.
-        (The dedicated dir won't have TikTok login, but Chrome will still launch.)
+      - If Chrome IS running: use a dedicated dir to avoid SingletonLock conflict,
+        and copy cookies from the user's profile so TikTok login is available.
     """
     user_dir = get_chrome_user_data_dir()
     if user_dir and user_dir.exists() and not is_chrome_running():
-        return user_dir, True
+        return user_dir, True, False
     DEDICATED_CHROME_DIR.mkdir(parents=True, exist_ok=True)
-    return DEDICATED_CHROME_DIR, False
+    cookies_copied = copy_chrome_cookies_to_dedicated(DEDICATED_CHROME_DIR)
+    return DEDICATED_CHROME_DIR, False, cookies_copied
 
 
 def find_executable(name: str) -> Optional[str]:
@@ -206,12 +268,15 @@ class DramaFinder:
 
         self.log("[*] Launching Chrome ...")
 
-        user_data_dir, is_user_profile = resolve_chrome_user_data_dir()
+        user_data_dir, is_user_profile, cookies_copied = resolve_chrome_user_data_dir()
         if user_data_dir:
             if not is_user_profile:
                 self.log(f"    Chrome is running — using dedicated profile: {user_data_dir}")
-                self.log("    [WARN] No TikTok login in dedicated profile.")
-                self.log("           If episodes fail to load, close Chrome and retry.")
+                if cookies_copied:
+                    self.log("    [OK] Cookies copied from Chrome (TikTok login available)")
+                else:
+                    self.log("    [WARN] No TikTok login in dedicated profile.")
+                    self.log("           If episodes fail to load, close Chrome and retry.")
             else:
                 self.log(f"    Using Chrome profile: {user_data_dir}")
         else:
@@ -242,6 +307,7 @@ class DramaFinder:
                     user_data_dir = DEDICATED_CHROME_DIR
                     user_data_dir.mkdir(parents=True, exist_ok=True)
                     is_user_profile = False
+                    cookies_copied = copy_chrome_cookies_to_dedicated(user_data_dir)
                     self.log("    Switching to dedicated profile (Chrome may be locking the profile)")
                 time.sleep(2)
             except Exception as e:
@@ -284,11 +350,36 @@ class DramaFinder:
         return opts
 
     def _impl(self, driver, video_url: str) -> DramaInfo:
+        # Inject fetch hook via CDP BEFORE navigating.
+        # CDP's addScriptToEvaluateOnNewDocument runs before any page script
+        # and survives navigation/refresh (unlike execute_script which is lost).
+        self.log("[*] Injecting fetch hook via CDP ...")
+        hook_script = self._fetch_hook_script()
+        use_cdp = False
+        try:
+            driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
+                'source': hook_script
+            })
+            use_cdp = True
+        except Exception as e:
+            self.log(f"    [WARN] CDP hook failed, will use fallback: {e}")
+
         self.log(f"[*] Opening video page: {video_url}")
         driver.set_page_load_timeout(60)
+        driver.set_script_timeout(30)
         driver.get(video_url)
         self.log("    Waiting for JS ...")
-        time.sleep(8)
+        time.sleep(12)
+
+        # Fallback: inject via execute_script + refresh if CDP unavailable
+        if not use_cdp:
+            self.log("    [FALLBACK] Injecting hook via execute_script + refresh ...")
+            try:
+                driver.execute_script(hook_script)
+                driver.refresh()
+                time.sleep(10)
+            except Exception as e:
+                self.log(f"    [WARN] Fallback inject failed: {e}")
 
         # 1) Extract dramaID from embedded JSON
         html = driver.page_source
@@ -304,64 +395,23 @@ class DramaFinder:
         self.log(f"    dramaID: {drama.drama_id}  author: @{drama.author}")
         self.log(f"    Total episodes: {drama.total_episodes}")
 
-        # 2) Inject fetch/XHR hook to capture /api/drama/episode/item_list/
-        self.log("[*] Hooking fetch to capture episode list API ...")
-        script = r"""
-        (function() {
-            window.__captured_bodies = [];
-            const origFetch = window.fetch;
-            window.fetch = function(...args) {
-                const url = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
-                const promise = origFetch.apply(this, args);
-                if (url.includes('/api/drama/episode/item_list/')) {
-                    promise.then(async (resp) => {
-                        try {
-                            const txt = await resp.clone().text();
-                            window.__captured_bodies.push(txt);
-                        } catch (e) {}
-                    }).catch(() => {});
-                }
-                return promise;
-            };
-            const origOpen = XMLHttpRequest.prototype.open;
-            const origSend = XMLHttpRequest.prototype.send;
-            XMLHttpRequest.prototype.open = function(method, url) {
-                this.__tkUrl = url;
-                return origOpen.apply(this, arguments);
-            };
-            XMLHttpRequest.prototype.send = function(...args) {
-                if (this.__tkUrl && this.__tkUrl.includes('/api/drama/episode/item_list/')) {
-                    this.addEventListener('load', () => {
-                        if (this.responseText) {
-                            window.__captured_bodies.push(this.responseText);
-                        }
-                    });
-                }
-                return origSend.apply(this, args);
-            };
-        })();
-        """
-        try:
-            driver.execute_script(script)
-        except Exception as e:
-            self.log(f"    [WARN] Inject failed: {e}")
-
-        # 3) Refresh to trigger API requests
-        self.log("    Reloading to trigger API ...")
-        driver.refresh()
-        time.sleep(10)
-
+        # 2) Collect captured API responses
         bodies = driver.execute_script("return window.__captured_bodies || [];")
+        api_urls = driver.execute_script("return window.__api_urls || [];")
         items: list[dict] = []
         for body in bodies:
             try:
                 api = json.loads(body)
                 if isinstance(api, dict) and "itemList" in api:
-                    for it in api["itemList"]:
-                        if isinstance(it, dict):
-                            items.append(it)
+                    items.extend(api["itemList"])
             except json.JSONDecodeError:
                 continue
+
+        # 3) Paginate: fetch remaining episodes if drama has more than captured
+        if api_urls and drama.total_episodes > 0:
+            items = self._fetch_remaining_episodes(
+                driver, api_urls[0], items, drama.total_episodes
+            )
 
         # Dedupe by id
         seen: set[str] = set()
@@ -386,6 +436,123 @@ class DramaFinder:
         if not drama.episodes:
             raise RuntimeError("No episodes captured. Check login state and network.")
         return drama
+
+    @staticmethod
+    def _fetch_hook_script() -> str:
+        """JavaScript that hooks fetch + XHR to capture episode list API responses."""
+        return r"""
+        (function() {
+            window.__captured_bodies = [];
+            window.__api_urls = [];
+            const origFetch = window.fetch;
+            window.fetch = function(...args) {
+                const url = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
+                if (url.includes('/api/drama/episode/item_list/')) {
+                    window.__api_urls.push(url);
+                }
+                const promise = origFetch.apply(this, args);
+                if (url.includes('/api/drama/episode/item_list/')) {
+                    promise.then(async (resp) => {
+                        try {
+                            const txt = await resp.clone().text();
+                            window.__captured_bodies.push(txt);
+                        } catch (e) {}
+                    }).catch(() => {});
+                }
+                return promise;
+            };
+            const origOpen = XMLHttpRequest.prototype.open;
+            const origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, url) {
+                this.__tkUrl = url;
+                return origOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function(...args) {
+                if (this.__tkUrl && this.__tkUrl.includes('/api/drama/episode/item_list/')) {
+                    this.addEventListener('load', () => {
+                        if (this.responseText) {
+                            window.__captured_bodies.push(this.responseText);
+                            window.__api_urls.push(this.__tkUrl);
+                        }
+                    });
+                }
+                return origSend.apply(this, args);
+            };
+        })();
+        """
+
+    def _fetch_remaining_episodes(self, driver, api_url: str,
+                                  items: list, total: int) -> list:
+        """Fetch remaining episodes via API cursor pagination.
+
+        TikTok returns ~24 episodes per page with hasMore + cursor.
+        We call the same API with an updated cursor from within the page
+        context (cookies are included automatically, same-origin).
+        """
+        from urllib.parse import urlparse, parse_qs, urlencode
+
+        parsed = urlparse(api_url)
+        params = {k: v[0] if isinstance(v, list) else v
+                  for k, v in parse_qs(parsed.query).items()}
+
+        # Get cursor + hasMore from the last captured response
+        last_cursor = len(items)
+        has_more = True
+        try:
+            bodies = driver.execute_script("return window.__captured_bodies || [];")
+            if bodies:
+                last_body = json.loads(bodies[-1])
+                cursor_val = last_body.get("cursor")
+                last_cursor = int(cursor_val) if cursor_val is not None else len(items)
+                has_more = last_body.get("hasMore", False)
+        except Exception:
+            pass
+
+        page = 1
+        while has_more and len(items) < total and page < 20:
+            params['cursor'] = str(last_cursor)
+            new_query = urlencode(params)
+            new_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{new_query}"
+
+            page += 1
+            self.log(f"    Fetching page {page} (cursor={last_cursor}) ...")
+
+            try:
+                result = driver.execute_async_script("""
+                    var callback = arguments[arguments.length - 1];
+                    var url = arguments[0];
+                    fetch(url, {credentials: 'include'})
+                        .then(function(r) { return r.text(); })
+                        .then(function(text) { callback(text); })
+                        .catch(function(e) { callback(''); });
+                """, new_url)
+            except Exception as e:
+                self.log(f"    [WARN] Page {page} fetch failed: {e}")
+                break
+
+            if not result:
+                break
+
+            try:
+                data = json.loads(result)
+                new_items = data.get("itemList", [])
+                if not new_items:
+                    break
+                items.extend(new_items)
+                # Update cursor: use API value if present, else advance by page size
+                new_cursor = data.get("cursor")
+                last_cursor = int(new_cursor) if new_cursor is not None else (last_cursor + len(new_items))
+                has_more = data.get("hasMore", False)
+                self.log(f"    Page {page}: +{len(new_items)} episodes "
+                         f"({len(items)}/{total})")
+                if not has_more:
+                    break
+            except json.JSONDecodeError:
+                break
+
+            time.sleep(1)
+
+        return items
 
     @staticmethod
     def _extract_universal_data(html: str) -> dict:
