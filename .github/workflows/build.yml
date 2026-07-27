@@ -67,6 +67,8 @@ jobs:
             --windowed `
             --name "TikTokDramaDownloader" `
             --collect-all yt_dlp `
+            --collect-all selenium `
+            --collect-all webdriver_manager `
             downloader.py
 
           if (-not (Test-Path "dist/TikTokDramaDownloader.exe")) {
@@ -93,6 +95,8 @@ jobs:
             --windowed \
             --name "TikTokDramaDownloader" \
             --collect-all yt_dlp \
+            --collect-all selenium \
+            --collect-all webdriver_manager \
             downloader.py
 
           if [ ! -d "dist/TikTokDramaDownloader.app" ]; then

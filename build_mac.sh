@@ -57,6 +57,8 @@ python3 -m PyInstaller \
     --windowed \
     --name "TikTokDramaDownloader" \
     --collect-all yt_dlp \
+    --collect-all selenium \
+    --collect-all webdriver_manager \
     downloader.py
 
 # Verify

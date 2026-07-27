@@ -69,6 +69,9 @@ python -m PyInstaller ^
     --onefile ^
     --windowed ^
     --name "TikTokDramaDownloader" ^
+    --collect-all yt_dlp ^
+    --collect-all selenium ^
+    --collect-all webdriver_manager ^
     downloader.py
 
 if errorlevel 1 (
