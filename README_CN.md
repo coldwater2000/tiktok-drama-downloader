@@ -10,14 +10,16 @@
 - 集数表达式灵活选择：`1-5`、`1,3,5`、`1-3,7,9-12`、`all`（全部）
 - 每集保存到以剧名命名的文件夹中
 - 两步音频合并，修复 TikTok 的 hevc 无声视频问题
-- 通过 Headless Chrome 拦截 API（TikTok 短剧集数列表接口需要浏览器生成的 X-Bogus 签名）
+- **浏览器支持**：Chrome（默认）或 Firefox — 在界面中选择
+- **Cookie 文件模式**（Chrome）：使用 Netscape 格式的 cookies.txt 文件，代替自动从浏览器提取
+- 通过 Headless 浏览器拦截 API（TikTok 短剧集数列表接口需要浏览器生成的 X-Bogus 签名）
 - 跨平台：通过 GitHub Actions 自动构建 Windows（.exe）和 macOS（.app）
 
 ## 环境要求
 
 | 需求 | 用途 | Windows | macOS |
 |------|------|---------|-------|
-| Google Chrome | 登录态 + API 签名 | https://google.com/chrome | https://google.com/chrome |
+| Google Chrome **或** Firefox | 登录态 + API 签名 | https://google.com/chrome 或 https://mozilla.org/firefox | 同左 |
 | ffmpeg / ffprobe | 音频合并 | https://www.gyan.dev/ffmpeg/builds/（将 `bin\` 加入 PATH） | `brew install ffmpeg` |
 | 网络 | 下载 | - | - |
 
@@ -82,9 +84,21 @@ PyInstaller 的 `--onefile` 模式将 Python 解释器和所有依赖打包成�
 
 ## 使用流程
 
-1. 打开 Chrome，登录 TikTok（登录态会共享给本工具）
+### 浏览器选择
+
+1. **Chrome**（默认）：自动使用你 Chrome 的 TikTok 登录态
+   - **自动提取**：从 Chrome profile 读取 cookies（默认，推荐）
+   - **使用 cookie 文件**：提供一个 `cookies.txt`（Netscape 格式）文件 — yt-dlp 和 Selenium 都使用它
+
+2. **Firefox**：使用你 Firefox 的 TikTok 登录态。需要已安装 Firefox。
+   - Firefox 暂不支持 cookie 文件模式。
+
+### 步骤
+
+1. 打开 Chrome 或 Firefox，登录 TikTok（登录态会共享给本工具）
 2. 运行 `TikTokDramaDownloader.exe`（Windows）或 `TikTokDramaDownloader.app`（macOS）
-3. 粘贴 TikTok 短剧链接，例如：
+3. 在界面中选择浏览器和 cookie 来源
+4. 粘贴 TikTok 短剧链接，例如：
    ```
    https://www.tiktok.com/@drama_account/video/7123456789012345678?lang=en
    ```
@@ -140,6 +154,8 @@ GUI -> Selenium 启动 Chrome（复用 Chrome 的 TikTok 登录态）
 tiktok-drama-downloader/
 +-- downloader.py          主 GUI 脚本（跨平台）
 +-- requirements.txt       Python 依赖
++-- extension/             Firefox WebExtension（manifest.json + content.js）
++-- tests/                 单元测试（cookie 解析器）
 +-- build.bat              Windows .exe 构建脚本（PyInstaller）
 +-- build_mac.sh           macOS .app 构建脚本（PyInstaller）
 +-- .github/workflows/

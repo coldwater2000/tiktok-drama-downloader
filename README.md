@@ -10,14 +10,16 @@ GUI app for Windows / macOS / Linux. Paste a TikTok short-drama URL + episode nu
 - Lets you pick episodes via simple expressions (`1-5`, `1,3,5`, `1-3,7,9-12`, `all`)
 - Each episode saved into a folder named after the drama
 - Two-step audio merge to fix TikTok's hevc-silent-video bug
-- Headless Chrome interception (TikTok's drama episode-list API requires browser-generated X-Bogus signatures)
+- **Browser support**: Chrome (default) or Firefox — choose in the GUI
+- **Cookie file mode** (Chrome): use a Netscape cookies.txt file instead of auto-extracting from the browser
+- Headless browser interception (TikTok's drama episode-list API requires browser-generated X-Bogus signatures)
 - Cross-platform: Windows (.exe) and macOS (.app) builds via GitHub Actions
 
 ## Requirements (on the user's machine)
 
 | Need | Why | Windows | macOS |
 |------|-----|---------|-------|
-| Google Chrome | Login session + API signatures | https://google.com/chrome | https://google.com/chrome |
+| Google Chrome **or** Firefox | Login session + API signatures | https://google.com/chrome or https://mozilla.org/firefox | same |
 | ffmpeg / ffprobe | Audio merging | https://www.gyan.dev/ffmpeg/builds/ (add `bin\` to PATH) | `brew install ffmpeg` |
 | Internet | Downloading | - | - |
 
@@ -82,9 +84,21 @@ PyInstaller `--onefile` bundles Python + all imports into a single file that ext
 
 ## Usage walk-through
 
-1. Open Chrome, log in to TikTok (session is shared with the app).
+### Browser selection
+
+1. **Chrome** (default): Uses your Chrome's TikTok login session automatically.
+   - **Auto-extract**: Reads cookies from your Chrome profile (default, recommended)
+   - **Cookie file**: Provide a `cookies.txt` (Netscape format) file — yt-dlp and Selenium both use it
+
+2. **Firefox**: Uses your Firefox's TikTok login session. Requires Firefox installed.
+   - Cookie file mode not yet supported for Firefox.
+
+### Steps
+
+1. Open Chrome or Firefox, log in to TikTok (session is shared with the app).
 2. Run `TikTokDramaDownloader.exe` (Windows) or `TikTokDramaDownloader.app` (macOS).
-3. Paste a TikTok URL like:
+3. Choose your browser and cookie source in the GUI.
+4. Paste a TikTok URL like:
    ```
    https://www.tiktok.com/@drama_account/video/7123456789012345678?lang=en
    ```
@@ -140,6 +154,8 @@ If headless gives you trouble (some TikTok variants block headless), edit `downl
 tiktok-drama-downloader/
 +-- downloader.py          Main GUI script (cross-platform)
 +-- requirements.txt       Python dependencies
++-- extension/             Firefox WebExtension (manifest.json + content.js)
++-- tests/                 Unit tests (cookie parser)
 +-- build.bat              Windows .exe builder (PyInstaller)
 +-- build_mac.sh           macOS .app builder (PyInstaller)
 +-- .github/workflows/
