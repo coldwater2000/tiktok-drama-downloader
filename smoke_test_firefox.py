@@ -3,9 +3,11 @@
 Firefox smoke test: verify WebExtension fetch hook can capture TikTok drama API.
 
 Usage:
-    python3 smoke_test_firefox.py <tiktok_drama_url>
+    python3 smoke_test_firefox.py <tiktok_drama_url> [proxy_url]
 
-Exit code 0 = success (captured episode API responses)
+    proxy_url: e.g. http://127.0.0.1:61366 (optional, needed in regions where TikTok is blocked)
+
+Exit code 0 = success (hook injected and captured API responses)
 Exit code 1 = failure
 """
 import sys
@@ -19,10 +21,11 @@ from pathlib import Path
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python3 smoke_test_firefox.py <tiktok_drama_url>")
+        print("Usage: python3 smoke_test_firefox.py <tiktok_drama_url> [proxy_url]")
         sys.exit(1)
 
     video_url = sys.argv[1]
+    proxy = sys.argv[2] if len(sys.argv) > 2 else None
     ext_dir = Path(__file__).parent / "extension"
     if not ext_dir.exists():
         print(f"[ERROR] extension/ not found at {ext_dir}")
@@ -44,10 +47,18 @@ def main():
 
     opts = webdriver.FirefoxOptions()
     opts.add_argument("--headless")
-    opts.add_extension(str(xpi_path))
 
     print("[*] Launching Firefox (headless) ...")
     driver = webdriver.Firefox(service=webdriver.firefox.service.Service(driver_path), options=opts)
+
+    # Install WebExtension after launch (FirefoxOptions.add_extension doesn't exist in Selenium 4)
+    print("[*] Installing WebExtension addon ...")
+    try:
+        addon_id = driver.install_addon(str(xpi_path), temporary=True)
+        print(f"    Addon installed: {addon_id}")
+    except Exception as e:
+        print(f"    [ERROR] Addon install failed: {e}")
+        sys.exit(1)
 
     try:
         print(f"[*] Opening: {video_url}")
