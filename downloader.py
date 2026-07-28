@@ -50,6 +50,7 @@ class EpisodeInfo:
     episode_number: int
     duration: int = 0
     title: str = ""
+    download_addr: str = ""  # direct CDN video URL from API (fallback for 203009)
 
 
 @dataclass
@@ -165,40 +166,103 @@ def find_extension_dir() -> Optional[Path]:
 
 
 def fetch_hook_script() -> str:
-    """JavaScript that hooks fetch + XHR to capture episode list API responses."""
+    """JavaScript that hooks fetch + XHR to capture episode list API responses.
+
+    v5: Content-based detection — captures ALL /api/ responses and checks
+    for episode data (itemList with dramaInfo/episodeNumber), not just
+    URL pattern matching. This handles API endpoint changes gracefully.
+    """
     return r"""
     (function() {
         window.__captured_bodies = [];
         window.__api_urls = [];
+        window.__all_urls = [];
+        window.__fetch_count = 0;
+        window.__match_count = 0;
+
+        function shouldCapture(url) {
+            if (!url) return false;
+            var l = url.toLowerCase();
+            return l.indexOf('drama') !== -1 || l.indexOf('episode') !== -1 ||
+                   l.indexOf('item_list') !== -1 || l.indexOf('series') !== -1;
+        }
+
+        function isEpisodeData(text) {
+            if (!text || text.length < 10) return false;
+            if (text.indexOf('itemList') === -1 && text.indexOf('aweme_list') === -1)
+                return false;
+            try {
+                var p = JSON.parse(text);
+                if (!p || typeof p !== 'object') return false;
+                var items = p.itemList || p.aweme_list || p.item_list;
+                if (!Array.isArray(items) || items.length === 0) return false;
+                for (var i = 0; i < Math.min(items.length, 5); i++) {
+                    var it = items[i];
+                    if (!it || typeof it !== 'object') continue;
+                    if (it.dramaInfo || it.episodeNumber !== undefined ||
+                        it.seriesId !== undefined || it.dramaId !== undefined)
+                        return true;
+                }
+                return false;
+            } catch(e) { return false; }
+        }
+
+        function tryStore(text, url) {
+            if (!text) return false;
+            if (isEpisodeData(text)) {
+                window.__captured_bodies.push(text);
+                if (window.__api_urls.indexOf(url) === -1)
+                    window.__api_urls.push(url);
+                window.__match_count++;
+                return true;
+            }
+            if (shouldCapture(url) && text.indexOf('itemList') !== -1) {
+                try {
+                    var p = JSON.parse(text);
+                    if (p && Array.isArray(p.itemList) && p.itemList.length > 0) {
+                        window.__captured_bodies.push(text);
+                        if (window.__api_urls.indexOf(url) === -1)
+                            window.__api_urls.push(url);
+                        window.__match_count++;
+                        return true;
+                    }
+                } catch(e) {}
+            }
+            return false;
+        }
+
         const origFetch = window.fetch;
         window.fetch = function(...args) {
             const url = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
-            if (url.includes('/api/drama/episode/item_list/')) {
-                window.__api_urls.push(url);
-            }
+            window.__fetch_count++;
+            if (window.__all_urls.length < 50) window.__all_urls.push(url);
+
             const promise = origFetch.apply(this, args);
-            if (url.includes('/api/drama/episode/item_list/')) {
+            if (url.indexOf('/api/') !== -1 || shouldCapture(url)) {
                 promise.then(async (resp) => {
                     try {
                         const txt = await resp.clone().text();
-                        window.__captured_bodies.push(txt);
+                        tryStore(txt, url);
                     } catch (e) {}
                 }).catch(() => {});
             }
             return promise;
         };
+
         const origOpen = XMLHttpRequest.prototype.open;
         const origSend = XMLHttpRequest.prototype.send;
         XMLHttpRequest.prototype.open = function(method, url) {
             this.__tkUrl = url;
+            if (window.__all_urls.length < 50 && typeof url === 'string')
+                window.__all_urls.push(url);
             return origOpen.apply(this, arguments);
         };
         XMLHttpRequest.prototype.send = function(...args) {
-            if (this.__tkUrl && this.__tkUrl.includes('/api/drama/episode/item_list/')) {
+            var u = this.__tkUrl || '';
+            if (u && (u.indexOf('/api/') !== -1 || shouldCapture(u))) {
                 this.addEventListener('load', () => {
                     if (this.responseText) {
-                        window.__captured_bodies.push(this.responseText);
-                        window.__api_urls.push(this.__tkUrl);
+                        tryStore(this.responseText, u);
                     }
                 });
             }
@@ -717,6 +781,10 @@ class FirefoxBackend(BrowserBackend):
                     except Exception:
                         pass
 
+        # Cookie file mode: inject cookies from file
+        if self.cookie_file:
+            self._inject_cookie_file(driver)
+
         return driver
 
     def inject_hook(self, driver) -> bool:
@@ -724,6 +792,38 @@ class FirefoxBackend(BrowserBackend):
         The content script runs at document_start, hooking fetch before any page script.
         Returns True (persistent across navigation)."""
         return True
+
+    def _inject_cookie_file(self, driver):
+        """Inject cookies from a Netscape-format cookie file into the Firefox
+        session via driver.add_cookie().
+
+        First navigates to tiktok.com so the cookie domain matches, then adds
+        each parsed cookie. Used when the user provides their own cookie file
+        rather than relying on profile extraction.
+        """
+        try:
+            with open(self.cookie_file, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception as e:
+            self.log(f"    [WARN] Failed to read cookie file: {e}")
+            return
+
+        cookies = parse_netscape_cookies(text)
+        if not cookies:
+            self.log(f"    [WARN] No cookies parsed from {self.cookie_file}")
+            return
+
+        driver.get("https://www.tiktok.com/")
+        time.sleep(2)
+
+        injected = 0
+        for cookie in cookies:
+            try:
+                driver.add_cookie(cookie)
+                injected += 1
+            except Exception:
+                continue
+        self.log(f"    [OK] Injected {injected}/{len(cookies)} cookies from file")
 
 
 # Backward-compatible module-level aliases (delegate to ChromeBackend)
@@ -757,6 +857,71 @@ class DramaFinder:
     def __init__(self, log: Callable[[str], None], backend: BrowserBackend):
         self.log = log
         self.backend = backend
+        self._cookie_file: Optional[Path] = None
+
+    @property
+    def cookie_file(self) -> Optional[Path]:
+        """Path to Netscape-format cookie file exported from browser session.
+
+        Returns None if cookies were not exported (e.g. find_drama() hasn't
+        been called or failed before cookies were captured).
+        """
+        return self._cookie_file
+
+    def _export_cookies(self, driver) -> Optional[Path]:
+        """Export cookies from the Selenium driver session to a Netscape-format
+        temp file for use by yt-dlp ``cookiefile``.
+
+        This is the MOST RELIABLE way to share auth state — the cookies are
+        from the exact same browser session that was used to discover episodes,
+        zero chance of profile mismatch.
+        """
+        try:
+            selenium_cookies = driver.get_cookies()
+            if not selenium_cookies:
+                self.log("    [cookies] No cookies in browser session")
+                return None
+
+            lines = ["# Netscape HTTP Cookie File",
+                     "# Generated by TikTok Drama Downloader",
+                     "# ",
+                     ""]
+            for c in selenium_cookies:
+                domain = c.get("domain", "")
+                # Netscape subdomain flag: TRUE when domain starts with '.'
+                subdomain_flag = "TRUE" if domain.startswith(".") else "FALSE"
+                path = c.get("path", "/")
+                secure_flag = "TRUE" if c.get("secure") else "FALSE"
+                # expiry: Selenium gives seconds since epoch; 0 = session cookie
+                expiry = str(int(c.get("expiry", 0) or 0))
+                name = c.get("name", "")
+                value = c.get("value", "")
+                # Skip cookies with empty name/value
+                if not name and not value:
+                    continue
+                lines.append(
+                    f"{domain}\t{subdomain_flag}\t{path}\t{secure_flag}\t"
+                    f"{expiry}\t{name}\t{value}"
+                )
+
+            if len(lines) <= 4:  # only header lines
+                self.log("    [cookies] No valid cookies to export")
+                return None
+
+            import tempfile
+            fd, path = tempfile.mkstemp(suffix=".txt", prefix="tiktok_cookies_")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+
+            self._cookie_file = Path(path)
+            tiktok_count = sum(1 for c in selenium_cookies
+                               if "tiktok" in (c.get("domain") or "").lower())
+            self.log(f"    [cookies] Exported {len(selenium_cookies)} cookies "
+                     f"({tiktok_count} TikTok) to session file")
+            return self._cookie_file
+        except Exception as e:
+            self.log(f"    [cookies] Export failed: {e}")
+            return None
 
     def find_drama(self, video_url: str) -> DramaInfo:
         self.log(f"[*] Launching {self.backend.get_browser_name()} ...")
@@ -766,7 +931,12 @@ class DramaFinder:
             try:
                 driver = self.backend.launch()
                 try:
-                    return self._impl(driver, video_url)
+                    drama = self._impl(driver, video_url)
+                    # Export cookies BEFORE driver.quit() — this is the
+                    # only window where we can read the active session.
+                    if not self._cookie_file:
+                        self._export_cookies(driver)
+                    return drama
                 finally:
                     try:
                         driver.quit()
@@ -822,22 +992,121 @@ class DramaFinder:
         self.log(f"    dramaID: {drama.drama_id}  author: @{drama.author}")
         self.log(f"    Total episodes: {drama.total_episodes}")
 
+        # 1.5) Dump performance.getEntries() — shows ALL network activity
+        # regardless of whether our hook intercepted it.
+        self.log("    [net] Dumping network activity (performance.getEntries)...")
+        try:
+            net_json = driver.execute_script("""
+                var entries = performance.getEntriesByType('resource');
+                var result = [];
+                for (var i = 0; i < Math.min(entries.length, 60); i++) {
+                    var e = entries[i];
+                    result.push(e.name.substring(0, 150));
+                }
+                return JSON.stringify({count: entries.length, urls: result});
+            """)
+            net = json.loads(net_json) if net_json else {}
+            self.log(f"    [net] total resources: {net.get('count', 0)}")
+            for u in net.get("urls", []):
+                self.log(f"    [net] {u}")
+        except Exception as e:
+            self.log(f"    [net] probe failed: {e}")
+
         # 2) Collect captured API responses
-        bodies = driver.execute_script("return window.__captured_bodies || [];")
-        api_urls = driver.execute_script("return window.__api_urls || [];")
+        # Firefox: content script stores data in closure variables and
+        # exposes them via __getCaptureState() returning a JSON string.
+        # Chrome: data on page window, no Xray issues.
+        if self.backend.get_browser_name() == "Firefox":
+            try:
+                diag_json = driver.execute_script(
+                    "return (typeof window.__getCaptureState === 'function') "
+                    "? window.__getCaptureState() : '{}';"
+                )
+                diag = json.loads(diag_json) if diag_json else {}
+                self.log(
+                    f"    [diag] ran={diag.get('ran')} err={diag.get('err')!r} "
+                    f"fetches={diag.get('fetches')} xhrs={diag.get('xhrs')} "
+                    f"matches={diag.get('matches')} "
+                    f"api_urls={len(diag.get('api_urls', []))} "
+                    f"bodies={len(diag.get('bodies', []))}"
+                )
+                all_urls = diag.get("all_urls", [])
+                self.log(f"    [diag] intercepted URLs ({len(all_urls)}):")
+                for u in all_urls:
+                    self.log(f"    [url] {u}")
+                bodies = diag.get("bodies", [])
+                api_urls = diag.get("api_urls", [])
+            except Exception as e:
+                self.log(f"    [diag] probe failed: {e}")
+                bodies = []
+                api_urls = []
+        else:
+            bodies = driver.execute_script("return window.__captured_bodies || [];")
+            api_urls = driver.execute_script("return window.__api_urls || [];")
+            # Chrome diagnostics
+            try:
+                fetch_count = driver.execute_script("return window.__fetch_count || 0;")
+                match_count = driver.execute_script("return window.__match_count || 0;")
+                all_urls = driver.execute_script("return window.__all_urls || [];")
+                self.log(
+                    f"    [diag] fetches={fetch_count} matches={match_count} "
+                    f"bodies={len(bodies)}"
+                )
+                self.log(f"    [diag] intercepted URLs ({len(all_urls)}):")
+                for u in all_urls[:50]:
+                    self.log(f"    [url] {u}")
+            except Exception:
+                pass
+
         items: list[dict] = []
         for body in bodies:
             try:
                 api = json.loads(body)
-                if isinstance(api, dict) and "itemList" in api:
-                    items.extend(api["itemList"])
+                if isinstance(api, dict):
+                    il = api.get("itemList") or api.get("aweme_list") or []
+                    if isinstance(il, list):
+                        items.extend(il)
             except json.JSONDecodeError:
                 continue
 
-        # 3) Paginate: fetch remaining episodes if drama has more than captured
+        # 3) FALLBACK A: Extract episodes from page's embedded JSON
+        # TikTok may include the first page of episodes in the page's
+        # __UNIVERSAL_DATA_FOR_REHYDRATION__ script tag.
+        if not items:
+            self.log("    [FALLBACK A] Trying page JSON episode extraction ...")
+            page_items = self._extract_episodes_from_page_json(data)
+            if page_items:
+                self.log(f"    [OK] Found {len(page_items)} episodes in page JSON")
+                items.extend(page_items)
+
+        # 4) FALLBACK B: Direct API fetch from page context
+        # If the hook didn't capture anything AND page JSON has no episodes,
+        # construct the API URL from dramaID and fetch directly.
+        if not items:
+            self.log("    [FALLBACK B] Trying direct API fetch ...")
+            direct_items, direct_urls = self._fetch_episodes_directly(
+                driver, drama.drama_id
+            )
+            if direct_items:
+                self.log(f"    [OK] Direct API returned {len(direct_items)} episodes")
+                items.extend(direct_items)
+                if not api_urls and direct_urls:
+                    api_urls = direct_urls
+
+        # 5) FALLBACK C: Fetch the drama detail page and extract episode IDs
+        # TikTok may have a drama landing page (e.g. /music/ or /drama/)
+        # that lists all episode video links in the HTML.
+        if not items:
+            self.log("    [FALLBACK C] Trying drama detail page extraction ...")
+            detail_items = self._fetch_drama_detail_page(driver, drama, video_url)
+            if detail_items:
+                self.log(f"    [OK] Detail page returned {len(detail_items)} episodes")
+                items.extend(detail_items)
+
+        # 6) Paginate: fetch remaining episodes if drama has more than captured
         if api_urls and drama.total_episodes > 0:
             items = self._fetch_remaining_episodes(
-                driver, api_urls[0], items, drama.total_episodes
+                driver, api_urls[0], items, drama.total_episodes, bodies
             )
 
         # Dedupe by id
@@ -852,20 +1121,334 @@ class DramaFinder:
         self.log(f"    Captured {len(unique)} episodes")
         for it in unique:
             di = it.get("dramaInfo") or {}
+            vid_obj = it.get("video") or {}
             drama.episodes.append(EpisodeInfo(
                 video_id=str(it.get("id")),
                 episode_number=int(di.get("episodeNumber") or 0) or (len(drama.episodes) + 1),
-                duration=int(it.get("video", {}).get("duration") or it.get("duration") or 0),
+                duration=int(vid_obj.get("duration") or it.get("duration") or 0),
                 title=(it.get("desc") or "")[:100],
+                download_addr=vid_obj.get("downloadAddr") or "",
             ))
 
         drama.episodes.sort(key=lambda e: e.episode_number)
         if not drama.episodes:
-            raise RuntimeError("No episodes captured. Check login state and network.")
+            raise RuntimeError(
+                "No episodes captured. Check login state and network.\n"
+                "Possible causes:\n"
+                "  1. Not logged into TikTok\n"
+                "  2. TikTok API endpoint changed\n"
+                "  3. Network/proxy issue\n"
+                "Check the [url] log lines to see what URLs were intercepted."
+            )
         return drama
 
+    @staticmethod
+    def _extract_episodes_from_page_json(data: dict) -> list[dict]:
+        """Walk the page's embedded JSON looking for episode-like items.
+
+        Searches for:
+        - itemList / seriesList / episodeList arrays with dramaInfo items
+        - videoList / aweme_list arrays with episode metadata
+        - Any array of objects that have dramaInfo.episodeNumber
+        - Drama detail objects with embedded video lists
+        """
+        results: list[dict] = []
+
+        # Episode-indicator keys that suggest an item is an episode
+        _EPISODE_KEYS = frozenset({
+            "dramaInfo", "episodeNumber", "seriesId", "dramaId",
+            "episode_number", "episode_index",
+        })
+
+        def _has_episode_indicator(item: dict) -> bool:
+            """Check if a single item looks like episode data."""
+            if not isinstance(item, dict):
+                return False
+            if item.get("dramaInfo"):
+                return True
+            if item.get("episodeNumber") is not None:
+                return True
+            if item.get("seriesId") is not None:
+                return True
+            if item.get("dramaId") is not None:
+                return True
+            if item.get("episode_number") is not None:
+                return True
+            if item.get("episode_index") is not None:
+                return True
+            # Nested video.dramaId
+            video = item.get("video")
+            if isinstance(video, dict) and video.get("dramaId"):
+                return True
+            # Nested aweme.dramaInfo
+            aweme = item.get("aweme")
+            if isinstance(aweme, dict) and aweme.get("dramaInfo"):
+                return True
+            return False
+
+        def walk(obj, depth=0):
+            if depth > 15:  # safety limit
+                return
+            if isinstance(obj, dict):
+                # Check known list keys that might contain episodes
+                for list_key in ("itemList", "seriesList", "episodeList",
+                                 "videoList", "videos", "list", "items",
+                                 "aweme_list", "awemeList", "dramaVideos"):
+                    il = obj.get(list_key)
+                    if isinstance(il, list) and il:
+                        # Check first few items for episode indicators
+                        sample = il[:min(len(il), 5)]
+                        if any(_has_episode_indicator(it) for it in sample if isinstance(it, dict)):
+                            results.extend(it for it in il if isinstance(it, dict))
+                            return  # Don't recurse deeper into this subtree
+
+                # Also check if this dict IS a drama detail with embedded episodes
+                # e.g. { dramaInfo: {...}, episodes: [...] }
+                for v in obj.values():
+                    walk(v, depth + 1)
+            elif isinstance(obj, list):
+                # Check if the list itself contains episode-like items
+                if len(obj) > 0 and len(obj) <= 200:  # reasonable episode count
+                    sample = obj[:min(len(obj), 5)]
+                    if all(isinstance(it, dict) for it in sample) and \
+                       any(_has_episode_indicator(it) for it in sample):
+                        results.extend(it for it in obj if isinstance(it, dict))
+                        return
+                for v in obj:
+                    walk(v, depth + 1)
+
+        walk(data)
+        return results
+
+    def _fetch_episodes_directly(self, driver, drama_id: str
+                                 ) -> tuple[list[dict], list[str]]:
+        """Fetch episode list directly by constructing the API URL from dramaID.
+
+        Tries multiple possible URL patterns since TikTok may have changed
+        the endpoint. Uses driver.execute_async_script to make the fetch
+        from within the page context (same-origin, includes cookies).
+        """
+        # Try multiple URL patterns + parameter combinations
+        base_urls = [
+            # Original known pattern
+            "https://www.tiktok.com/api/drama/episode/item_list/",
+            # Alternative paths
+            "https://www.tiktok.com/api/drama/series/episode_list/",
+            "https://www.tiktok.com/api/drama/episode/list/",
+            "https://www.tiktok.com/api/drama/video/list/",
+            "https://www.tiktok.com/api/drama/item/list/",
+            # Without 'drama' prefix
+            "https://www.tiktok.com/api/episode/item_list/",
+            # Possible 'playlet' endpoint (TikTok's internal name for short drama)
+            "https://www.tiktok.com/api/playlet/drama/episode/list/",
+        ]
+
+        # Parameter sets to try
+        param_sets = [
+            {"aid": "1988", "dramaID": drama_id, "cursor": "0", "count": "30"},
+            {"aid": "1988", "dramaID": drama_id, "cursor": "0", "count": "48"},
+            {"aid": "1988", "seriesId": drama_id, "cursor": "0", "count": "30"},
+            {"aid": "1233", "dramaID": drama_id, "cursor": "0", "count": "30"},
+        ]
+
+        items: list[dict] = []
+        matched_url = None
+
+        for base_url in base_urls:
+            for params in param_sets:
+                from urllib.parse import urlencode
+                url = f"{base_url}?{urlencode(params)}"
+
+                # Skip mismatched param/base combos (e.g., seriesId with drama/ path)
+                if "seriesId" in params and "series" not in base_url:
+                    continue
+                if "series" in base_url and "seriesId" not in params:
+                    continue
+
+                try:
+                    self.log(f"    [direct] Trying: {url[:90]}...")
+                    result = driver.execute_async_script("""
+                        var callback = arguments[arguments.length - 1];
+                        var url = arguments[0];
+                        fetch(url, {credentials: 'include'})
+                            .then(function(r) {
+                                if (!r.ok) { return '{"error": "http_' + r.status + '"}'; }
+                                return r.text();
+                            })
+                            .then(function(text) { callback(text); })
+                            .catch(function(e) { callback('{"error": "' + String(e) + '"}'); });
+                    """, url)
+
+                    if not result or len(result) < 10:
+                        continue
+
+                    try:
+                        data = json.loads(result)
+                    except json.JSONDecodeError:
+                        self.log(f"    [direct] Not JSON (len={len(result)}, "
+                                 f"preview={result[:80]})")
+                        continue
+
+                    if not isinstance(data, dict):
+                        continue
+
+                    err = data.get("error") or data.get("status_msg")
+                    status_code = data.get("statusCode") or data.get("status_code")
+                    if err:
+                        self.log(f"    [direct] Error: {str(err)[:60]}")
+                        continue
+                    if status_code and status_code != 0:
+                        self.log(f"    [direct] Status code: {status_code}")
+                        continue
+
+                    # Check for episode data — multiple possible formats
+                    il = (data.get("itemList") or data.get("aweme_list") or
+                          data.get("item_list") or data.get("list") or
+                          data.get("videos") or data.get("episodes") or [])
+                    if isinstance(il, list) and il:
+                        # Verify items have episode-like structure
+                        has_episode = any(
+                            isinstance(it, dict) and (
+                                it.get("dramaInfo") or
+                                it.get("episodeNumber") is not None or
+                                it.get("dramaId") is not None or
+                                (isinstance(it.get("video"), dict) and
+                                 it["video"].get("dramaId"))
+                            )
+                            for it in il[:5]
+                        )
+                        if has_episode:
+                            items.extend(il)
+                            matched_url = url
+                            self.log(f"    [direct] SUCCESS! Got {len(il)} episodes")
+                            break
+                        else:
+                            self.log(f"    [direct] Got {len(il)} items but no episode data")
+                            # If we got items with IDs, save them anyway as a
+                            # last resort (they might still be the episodes)
+                            if all(isinstance(it, dict) and it.get("id") for it in il[:3]):
+                                self.log(f"    [direct] Items have IDs; using as fallback")
+                                items.extend(il)
+                                matched_url = url
+                                break
+                    else:
+                        # Maybe the response has a different structure
+                        resp_keys = list(data.keys())[:5]
+                        self.log(f"    [direct] No itemList; keys={resp_keys}")
+
+                except Exception as e:
+                    self.log(f"    [direct] Fetch failed: {str(e)[:60]}")
+                    continue
+
+            if items:
+                break
+
+        api_urls = [matched_url] if matched_url else []
+        return items, api_urls
+
+    def _fetch_drama_detail_page(self, driver, drama: DramaInfo,
+                                  video_url: str) -> list[dict]:
+        """FALLBACK C: Extract episode IDs from the page by searching ALL
+        script/data elements and scraping video links.
+
+        This handles cases where TikTok embeds episode data in non-standard
+        locations that _extract_universal_data doesn't catch.
+        """
+        try:
+            html = driver.page_source
+
+            # Strategy 1: Search ALL <script> tags for JSON with episode data
+            all_scripts = re.findall(
+                r'<script[^>]*?>(.*?)</script>', html, re.S
+            )
+            for script_content in all_scripts:
+                # Try to find JSON objects with itemList
+                for m in re.finditer(
+                    r'\{[^{}]*?"itemList"\s*:\s*\[.*?\][^{}]*?\}',
+                    script_content, re.S,
+                ):
+                    try:
+                        data = json.loads(m.group(0))
+                        il = data.get("itemList", [])
+                        if isinstance(il, list) and il:
+                            # Check first item
+                            sample = il[0] if il else {}
+                            if isinstance(sample, dict):
+                                if sample.get("dramaInfo") or sample.get("id"):
+                                    self.log(f"    [FALLBACK C] Found {len(il)} items in script tag")
+                                    return list(il)
+                    except (json.JSONDecodeError, RecursionError):
+                        continue
+
+            # Strategy 2: Search for video links matching the drama author
+            author = drama.author
+            if author:
+                # Find all video links by this author on the page
+                video_ids = set()
+                for m in re.finditer(
+                    rf'@?{re.escape(author)}/video/(\d+)', html
+                ):
+                    video_ids.add(m.group(1))
+
+                if video_ids:
+                    self.log(
+                        f"    [FALLBACK C] Found {len(video_ids)} video IDs "
+                        f"from author @{author}"
+                    )
+                    # Create minimal episode items from video IDs
+                    return [
+                        {"id": vid, "dramaInfo": {"episodeNumber": i + 1}}
+                        for i, vid in enumerate(sorted(video_ids))
+                    ]
+
+            # Strategy 3: Search for any JSON embedded in JS variables
+            # Look for `window.__XXX__ = {...}` assignments
+            for m in re.finditer(
+                r'(?:window\.|self\.)?__(\w+)__\s*=\s*({.*?});\s*\n',
+                html, re.S,
+            ):
+                try:
+                    data = json.loads(m.group(2))
+                    page_items = self._extract_episodes_from_page_json(data)
+                    if page_items:
+                        self.log(
+                            f"    [FALLBACK C] Found {len(page_items)} episodes "
+                            f"in __{m.group(1)}__"
+                        )
+                        return page_items
+                except (json.JSONDecodeError, RecursionError):
+                    continue
+
+            # Strategy 4: Search for base64-encoded or URL-encoded JSON
+            for m in re.finditer(
+                r'(?:data|state|props|config)\s*[:=]\s*["\']([^"\']{100,})["\']',
+                html,
+            ):
+                encoded = m.group(1)
+                # Try URL-decode -> JSON
+                from urllib.parse import unquote
+                try:
+                    decoded = unquote(encoded)
+                    if decoded.startswith("{") and decoded.endswith("}"):
+                        data = json.loads(decoded)
+                        page_items = self._extract_episodes_from_page_json(data)
+                        if page_items:
+                            self.log(
+                                f"    [FALLBACK C] Found {len(page_items)} episodes "
+                                f"in encoded data"
+                            )
+                            return page_items
+                except Exception:
+                    continue
+
+        except Exception as e:
+            self.log(f"    [FALLBACK C] Error: {str(e)[:60]}")
+
+        return []
+
     def _fetch_remaining_episodes(self, driver, api_url: str,
-                                  items: list, total: int) -> list:
+                                  items: list, total: int,
+                                  captured_bodies: list = None) -> list:
         """Fetch remaining episodes via API cursor pagination."""
         from urllib.parse import urlparse, parse_qs, urlencode
 
@@ -876,7 +1459,14 @@ class DramaFinder:
         last_cursor = len(items)
         has_more = True
         try:
-            bodies = driver.execute_script("return window.__captured_bodies || [];")
+            # Use captured_bodies if provided (avoids Xray issues in Firefox);
+            # fall back to Chrome's window variable only if not provided
+            if captured_bodies is not None:
+                bodies = captured_bodies
+            else:
+                bodies = driver.execute_script(
+                    "return window.__captured_bodies || [];"
+                )
             if bodies:
                 last_body = json.loads(bodies[-1])
                 cursor_val = last_body.get("cursor")
@@ -932,18 +1522,63 @@ class DramaFinder:
 
     @staticmethod
     def _extract_universal_data(html: str) -> dict:
+        """Extract embedded JSON data from TikTok page HTML.
+
+        Tries multiple script tag patterns, including common JS variable
+        assignments like `window.__INITIAL_STATE__ = {...}` and
+        `self.__pace_f.push([..., {...}])`.
+        """
+        # Pattern 1: __UNIVERSAL_DATA_FOR_REHYDRATION__ (most common)
         m = re.search(
             r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
             html, re.S,
         )
-        if not m:
-            m = re.search(r'<script id="SIGI_STATE"[^>]*>(.*?)</script>', html, re.S)
-        if not m:
-            return {}
-        try:
-            return json.loads(m.group(1))
-        except json.JSONDecodeError:
-            return {}
+        if m:
+            try:
+                return json.loads(m.group(1))
+            except json.JSONDecodeError:
+                pass
+
+        # Pattern 2: SIGI_STATE
+        m = re.search(r'<script id="SIGI_STATE"[^>]*>(.*?)</script>', html, re.S)
+        if m:
+            try:
+                return json.loads(m.group(1))
+            except json.JSONDecodeError:
+                pass
+
+        # Pattern 3: Any script with type="application/json"
+        for m in re.finditer(
+            r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', html, re.S
+        ):
+            try:
+                data = json.loads(m.group(1))
+                if isinstance(data, dict) and data:
+                    return data
+            except json.JSONDecodeError:
+                continue
+
+        # Pattern 4: window.__INITIAL_STATE__ = {...};
+        m = re.search(r'window\.__INITIAL_STATE__\s*=\s*({.*?});', html, re.S)
+        if m:
+            try:
+                return json.loads(m.group(1))
+            except json.JSONDecodeError:
+                pass
+
+        # Pattern 5: self.__pace_f.push([..., {...}]) — TikTok's SSR data
+        for m in re.finditer(
+            r'self\.__pace_f\s*\.\s*push\s*\(\s*\[.*?(\{[^]]*?\})\s*\]\s*\)',
+            html, re.S,
+        ):
+            try:
+                data = json.loads(m.group(1))
+                if isinstance(data, dict) and data:
+                    return data
+            except json.JSONDecodeError:
+                continue
+
+        return {}
 
     def _parse_drama_info(self, data: dict, video_url: str) -> Optional[DramaInfo]:
         def walk(obj) -> Optional[dict]:
@@ -1021,9 +1656,31 @@ class EpisodeDownloader:
         try:
             self.log(f"    [DOWN] Ep{episode.episode_number} (id={episode.video_id}, {episode.duration}s)")
 
-            formats = self._list_formats(url)
+            # Retry loop: TikTok sometimes rate-limits individual video access
+            # (status code 203009). Back off and retry a few times.
+            for dl_attempt in range(3):
+                formats = self._list_formats(url)
+                if formats:
+                    break
+                if dl_attempt < 2:
+                    wait = (dl_attempt + 1) * 4
+                    self.log(f"    [RETRY] format-list failed, waiting {wait}s...")
+                    time.sleep(wait)
             if not formats:
-                self.log("    [FAIL] No formats; skipping")
+                # ── FALLBACK: Direct CDN download ──
+                if episode.download_addr:
+                    self.log("    [FALLBACK] yt-dlp blocked, trying direct CDN URL...")
+                    video_tmp = tmpdir / f"{episode.video_id}_direct.mp4"
+                    if self._download_direct(episode.download_addr, video_tmp):
+                        if self._has_audio(video_tmp):
+                            self.log("    [OK] Direct download with audio")
+                            return self._finalize(video_tmp, episode, output_dir)
+                        else:
+                            self.log("    [WARN] Direct download has no audio; using as-is")
+                            return self._finalize(video_tmp, episode, output_dir)
+                    else:
+                        self.log("    [FAIL] Direct download also failed")
+                self.log("    [FAIL] No formats after retries; skipping")
                 return None
 
             # Filter out watermarked/invalid
@@ -1040,8 +1697,17 @@ class EpisodeDownloader:
             self.log(f"    Best: {best['height']}p {best.get('vcodec','?')} ({best['format_id']})")
 
             video_tmp = tmpdir / f"{episode.video_id}_video.mp4"
-            if not self._download_one(url, best["format_id"], video_tmp):
-                self.log("    [FAIL] Video download failed")
+            downloaded = False
+            for dl_attempt in range(3):
+                if self._download_one(url, best["format_id"], video_tmp):
+                    downloaded = True
+                    break
+                if dl_attempt < 2:
+                    wait = (dl_attempt + 1) * 5
+                    self.log(f"    [RETRY] download failed, waiting {wait}s...")
+                    time.sleep(wait)
+            if not downloaded:
+                self.log("    [FAIL] Video download failed after retries")
                 return None
 
             if self._has_audio(video_tmp):
@@ -1163,6 +1829,96 @@ class EpisodeDownloader:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             return r.returncode == 0 and output.exists() and output.stat().st_size > 0
         except Exception:
+            return False
+
+    def _download_direct(self, url: str, output: Path) -> bool:
+        """Fallback: download video directly from CDN URL using urllib + cookies.
+
+        Used when yt-dlp's TikTok extractor returns 203009 (video page blocked)
+        but the CDN downloadAddr from the episode API is still accessible.
+
+        Returns True if the file was downloaded successfully.
+        """
+        import http.cookiejar
+        import urllib.request
+
+        cj = http.cookiejar.MozillaCookieJar()
+        cookie_source = "none"
+
+        try:
+            if self.cookie_file:
+                cj.load(self.cookie_file)
+                cookie_source = f"file: {Path(self.cookie_file).name}"
+            elif self.cookies_from_browser:
+                # Browser auto-detect: yt-dlp reads cookies natively, but
+                # urllib can't. Use yt-dlp to dump cookies to a temp file.
+                import tempfile
+                tmp_cj = Path(tempfile.mktemp(suffix=".txt"))
+                try:
+                    cmd = [
+                        sys.executable, "-m", "yt_dlp",
+                        "--cookies-from-browser", self.cookies_from_browser,
+                        "--cookies", str(tmp_cj),
+                        "--quiet", "--no-warnings",
+                        "https://www.tiktok.com/"
+                    ]
+                    subprocess.run(cmd, capture_output=True, timeout=30)
+                    if tmp_cj.exists() and tmp_cj.stat().st_size > 100:
+                        cj.load(str(tmp_cj))
+                        cookie_source = f"browser: {self.cookies_from_browser}"
+                except Exception as e:
+                    self.log(f"    [DRCT] Browser cookie export failed: {e}")
+        except Exception as e:
+            self.log(f"    [DRCT] Cookie load failed: {e}")
+            return False
+
+        cookie_count = sum(1 for _ in cj)
+        if cookie_count == 0:
+            self.log("    [DRCT] No cookies available for direct download")
+            return False
+
+        proxy_handler = None
+        if self.proxy:
+            proxy_handler = urllib.request.ProxyHandler(
+                {"http": self.proxy, "https": self.proxy}
+            )
+
+        handlers = [urllib.request.HTTPCookieProcessor(cj)]
+        if proxy_handler:
+            handlers.insert(0, proxy_handler)
+        opener = urllib.request.build_opener(*handlers)
+
+        try:
+            self.log(f"    [DRCT] Downloading from CDN ({cookie_source}, {cookie_count} cookies)...")
+            req = urllib.request.Request(url)
+            req.add_header("Referer", "https://www.tiktok.com/")
+            req.add_header(
+                "User-Agent",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            )
+
+            with opener.open(req, timeout=120) as resp:
+                if resp.status != 200:
+                    self.log(f"    [DRCT] HTTP {resp.status}")
+                    return False
+                total = resp.getheader("Content-Length")
+                total_s = f" ({int(total)//1024//1024}MB)" if total else ""
+                self.log(f"    [DRCT] Connected, downloading{total_s}...")
+
+                with open(str(output), "wb") as f:
+                    downloaded = 0
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+
+                self.log(f"    [DRCT] Downloaded {downloaded//1024//1024}MB")
+            return output.exists() and output.stat().st_size > 0
+        except Exception as e:
+            self.log(f"    [DRCT] Download failed: {e}")
             return False
 
     @staticmethod
@@ -1370,6 +2126,8 @@ class DownloaderApp:
 
     def _work(self, url: str, proxy: Optional[str]):
         try:
+            finder = None
+            download_cookie_file = None
             self._log("=" * 60)
             self._log(f"[TARGET] {url}")
 
@@ -1377,18 +2135,18 @@ class DownloaderApp:
             browser = self.var_browser.get()
             cookie_source = self.var_cookie_source.get()
             cookie_file = None
-            cookies_from_browser = "chrome"
+            cookies_from_browser = "chrome" if browser == "Chrome" else "firefox"
 
-            if browser == "Chrome" and cookie_source == "file":
+            if cookie_source == "file":
                 cookie_file = self.var_cookie_file.get().strip() or None
-                cookies_from_browser = None
+                cookies_from_browser = None  # cookie_file takes priority
 
             if browser == "Chrome":
                 backend = ChromeBackend(
                     self._log, proxy=proxy, headless=True, cookie_file=cookie_file)
             elif browser == "Firefox":
                 backend = FirefoxBackend(
-                    self._log, proxy=proxy, headless=True)
+                    self._log, proxy=proxy, headless=True, cookie_file=cookie_file)
             else:
                 backend = ChromeBackend(
                     self._log, proxy=proxy, headless=True, cookie_file=cookie_file)
@@ -1396,6 +2154,37 @@ class DownloaderApp:
             finder = DramaFinder(self._log, backend=backend)
             drama = finder.find_drama(url)
             self._log(f"[INFO] {drama.name} - {drama.total_episodes} episodes total, {len(drama.episodes)} captured")
+
+            # ── Cookie auth for yt-dlp downloads ──────────────────────────
+            # Priority (highest first):
+            #   1. User-provided cookie FILE → pass directly to yt-dlp cookiefile
+            #      (no conversion — the file is already Netscape format)
+            #   2. Browser auto-detect → yt-dlp cookiesfrombrowser
+            #      (yt-dlp reads the browser's SQLite DB directly)
+            #   3. Session-exported temp file → last resort
+            #      (from _export_cookies → Selenium get_cookies → Netscape;
+            #       this double-conversion can lose cookies, so use only as
+            #       fallback)
+            download_cookie_file = None
+            download_cookies_from_browser = None
+
+            if cookie_file:
+                # User provided a cookie file — use it DIRECTLY for yt-dlp.
+                # This file is already in valid Netscape format; passing it
+                # through _export_cookies would convert it (lose data).
+                download_cookie_file = cookie_file
+                self._log(f"[INFO] Download auth: cookie file ({Path(cookie_file).name})")
+            elif cookies_from_browser:
+                # Browser auto-detect — let yt-dlp extract cookies directly
+                # from the browser database. This is reliable and avoids
+                # any format conversion.
+                download_cookies_from_browser = cookies_from_browser
+                self._log(f"[INFO] Download auth: browser ({cookies_from_browser})")
+            elif finder.cookie_file:
+                # Last resort: use the session-exported temp file.
+                # _export_cookies did Selenium get_cookies → Netscape.
+                download_cookie_file = finder.cookie_file
+                self._log(f"[INFO] Download auth: session export (fallback)")
 
             ep_nums = parse_episode_range(self.var_episodes.get(), drama.total_episodes or 1000)
             if not ep_nums:
@@ -1417,8 +2206,8 @@ class DownloaderApp:
             self._log(f"[INFO] Output: {drama_dir}")
 
             dl = EpisodeDownloader(self._log, proxy=proxy,
-                                   cookies_from_browser=cookies_from_browser,
-                                   cookie_file=cookie_file)
+                                   cookies_from_browser=download_cookies_from_browser,
+                                   cookie_file=download_cookie_file)
             ok_count, fail_count = 0, 0
             for ep in selected:
                 result = dl.download_episode(ep, drama_dir, drama.author)
@@ -1428,6 +2217,21 @@ class DownloaderApp:
                     self._log(f"  [OK] Ep{ep.episode_number}: {result.name} ({size_mb}MB)")
                 else:
                     fail_count += 1
+                    # Retry once with a delay for rate-limited downloads
+                    self._log(f"    [RETRY] Ep{ep.episode_number} — waiting 5s...")
+                    time.sleep(5)
+                    result = dl.download_episode(ep, drama_dir, drama.author)
+                    if result:
+                        ok_count += 1
+                        fail_count -= 1
+                        size_mb = result.stat().st_size // 1024 // 1024
+                        self._log(f"  [OK] Ep{ep.episode_number}: {result.name} ({size_mb}MB)")
+                    else:
+                        self._log(f"  [FAIL] Ep{ep.episode_number} after retry")
+
+                # Pause between downloads to avoid rate limiting
+                if ok_count + fail_count < len(selected):
+                    time.sleep(3)
 
             self._log("=" * 60)
             self._log(f"[DONE] Success: {ok_count}, Failed: {fail_count}")
@@ -1437,6 +2241,15 @@ class DownloaderApp:
             import traceback
             self._log(traceback.format_exc())
         finally:
+            # Clean up temp cookie file from session export
+            # (only cleanup files created by _export_cookies, not user's own cookie file)
+            try:
+                if finder is not None and finder.cookie_file:
+                    cf = finder.cookie_file
+                    if cf.exists() and "tiktok_cookies_" in str(cf):
+                        cf.unlink()
+            except Exception:
+                pass
             self.is_running = False
             try:
                 self.root.after(0, self._done)

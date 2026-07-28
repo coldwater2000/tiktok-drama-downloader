@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "TikTok Drama Hook (localtest)",
+  "version": "1.0",
+  "description": "LOCAL TEST ONLY — matches all URLs so content.js runs on localhost",
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}
