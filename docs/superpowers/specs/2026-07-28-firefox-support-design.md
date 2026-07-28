@@ -110,12 +110,13 @@ Firefox profile 路径不固定，需扫描 `profiles.ini` 找到默认 profile�
 - 新增浏览器选择下拉框（或单选按钮）：`Chrome` / `Firefox`
 - 默认 `Chrome`（向后兼容）
 - 选择 Firefox 但本机未安装 Firefox 时，启动时报明确错误：「未检测到 Firefox，请安装或改用 Chrome」
+- Chrome 选中时显示 cookie 来源单选组（自动提取 / 使用 cookie 文件 + 文件选择框），详见 §10
 
 ## 8. 涉及文件
 
 | 文件 | 改动类型 | 说明 |
 |------|---------|------|
-| `downloader.py` | 重构 + 新增 | 抽象 `BrowserBackend` + `ChromeBackend` + `FirefoxBackend` + GUI 加选择框 |
+| `downloader.py` | 重构 + 新增 | 抽象 `BrowserBackend` + `ChromeBackend` + `FirefoxBackend` + `Downloader` 支持 cookie_file 模式 + GUI 加浏览器/cookie 来源选择 |
 | `extension/manifest.json` | 新增 | WebExtension 清单 |
 | `extension/content.js` | 新增 | hook 注入逻辑 |
 | `requirements.txt` | 无需改 | webdriver_manager 已含 firefox 模块 |
@@ -146,9 +147,81 @@ Firefox profile 路径不固定，需扫描 `profiles.ini` 找到默认 profile�
 | Firefox headless 下 TikTok 反爬 | 高（未知） | 冒烟测试先行，不通过则调整策略 |
 | 用户机器没装 Firefox | 低 | 启动时明确报错引导 |
 
-## 10. 非目标（YAGNI）
+## 10. Chrome Cookie 来源选项
+
+### 10.1 需求
+
+Chrome 模式下，新增 cookie 来源选项，二选一：
+
+| 选项 | Selenium 抓剧集列表的登录态 | yt-dlp 下载参数 |
+|------|----------------------------|-----------------|
+| **自动提取**（默认，现状） | 复制 Chrome profile 的 SQLite cookies | `cookiesfrombrowser=("chrome",)` |
+| **使用 cookie 文件** | 解析 cookies.txt，用 `driver.add_cookie()` 注入 | `cookiefile="<路径>"` |
+
+选"使用 cookie 文件"时，用户通过文件选择框指定一个 Netscape 格式的 `cookies.txt`。
+
+### 10.2 为什么 cookie 文件模式需要注入 Selenium
+
+用户只提了 yt-dlp 参数的替换（`--cookies-from-browser chrome` → `-cookies cookies.txt`），但抓剧集列表这一步**也依赖登录态**——TikTok 的 `/api/drama/episode/item_list/` 需要 `sessionid` 等 cookie 才会返回数据。现状靠复制 Chrome SQLite cookies 实现。
+
+改用 cookie 文件后，Chrome 用独立 profile（不含登录态），启动后需先把 cookies.txt 的内容注入到浏览器，否则抓不到剧集。所以 cookie 文件模式下：
+
+- Chrome 启动用**独立 profile**（不复制 Chrome 的 SQLite cookies，因为登录态来自文件）
+- 启动后先导航到 `https://www.tiktok.com/`
+- 解析 Netscape cookies.txt，对 TikTok 域的 cookie 逐个 `driver.add_cookie()`
+- 然后再访问短剧链接、注入 fetch hook 抓剧集列表
+
+### 10.3 Netscape cookies.txt 解析
+
+cookies.txt 是 Netscape 格式，每行一条 cookie，字段以 tab 分隔：
+```
+#Domain   IncludeSubdomain   Path   Secure   Expiry   Name   Value
+.tiktok.com   TRUE   /   TRUE   1735689600   sessionid   xxx
+```
+解析逻辑简单（跳过 `#` 注释行 + 按 tab split）。yt-dlp 自身也能读这个格式（`cookiefile` 参数），无需额外转换。
+
+### 10.4 Downloader 类改动
+
+`Downloader.__init__` 现有签名：
+```python
+def __init__(self, log, proxy=None, cookies_from_browser="chrome"):
+```
+
+改为支持两种模式：
+```python
+def __init__(self, log, proxy=None,
+             cookies_from_browser=None,   # 自动提取模式用，如 "chrome"
+             cookie_file=None):           # cookie 文件模式用，如 "path/cookies.txt"
+```
+
+`_list_formats` / `_download_one` 里：
+```python
+if self.cookie_file:
+    opts["cookiefile"] = self.cookie_file          # 等价 -cookies cookies.txt
+elif self.cookies_from_browser:
+    opts["cookiesfrombrowser"] = (self.cookies_from_browser,)  # 等价 --cookies-from-browser chrome
+```
+
+二者互斥：传了 cookie_file 就用文件，否则回退到浏览器提取。
+
+### 10.5 GUI 改动（补充 §7）
+
+Chrome 选中时，显示 cookie 来源单选组：
+- 「自动从浏览器提取」（默认）
+- 「使用 cookie 文件」+ 文件选择按钮
+
+选 Firefox 时此选项隐藏（Firefox 的 cookie 注入走 §5 的 SQLite 复制，后续可扩展 cookie 文件支持）。
+
+构造 `DramaFetcher` 和 `Downloader` 时，根据选择传递 `cookies_from_browser` 或 `cookie_file`。
+
+### 10.6 Firefox 不支持 cookie 文件模式吗？
+
+本 spec 只给 Chrome 加 cookie 文件选项（按用户要求）。Firefox 同样适用该模式（cookies.txt 是通用格式，`driver.add_cookie` 在 Firefox 也支持），但留作后续扩展，避免扩大本次改动范围。
+
+## 11. 非目标（YAGNI）
 
 - 不支持 Linux 专属打包（现仍只构建 Windows + macOS）
 - 不支持 Edge / Safari 等其他浏览器
 - 不做浏览器自动检测（用户手动选）
 - 不做 Firefox cookies 的 Keychain 等价物（Firefox 本就明文，无需）
+- 不做 Firefox 的 cookie 文件模式（仅 Chrome，Firefox 留作后续扩展）
