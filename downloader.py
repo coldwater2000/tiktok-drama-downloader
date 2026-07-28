@@ -1207,6 +1207,34 @@ class DownloaderApp:
         ttk.Entry(out_frame, textvariable=self.var_output).grid(row=0, column=0, sticky="ew")
         ttk.Button(out_frame, text="Browse...", command=self._browse_output).grid(row=0, column=1, padx=(4, 0))
 
+        # Browser selection (row=4)
+        ttk.Label(form, text="Browser:").grid(row=4, column=0, sticky="w", pady=4)
+        browser_frame = ttk.Frame(form)
+        browser_frame.grid(row=4, column=1, sticky="w", pady=4, padx=(8, 0))
+        ttk.Radiobutton(browser_frame, text="Chrome", variable=self.var_browser,
+                        value="Chrome", command=self._on_browser_change).pack(side="left")
+        ttk.Radiobutton(browser_frame, text="Firefox", variable=self.var_browser,
+                        value="Firefox", command=self._on_browser_change).pack(side="left", padx=(8, 0))
+
+        # Cookie source (row=5) -- Chrome only
+        ttk.Label(form, text="Cookie source:").grid(row=5, column=0, sticky="w", pady=4)
+        cookie_frame = ttk.Frame(form)
+        cookie_frame.grid(row=5, column=1, sticky="ew", pady=4, padx=(8, 0))
+        cookie_frame.columnconfigure(0, weight=1)
+        self.cookie_inner = ttk.Frame(cookie_frame)
+        self.cookie_inner.grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(self.cookie_inner, text="Auto-extract from browser",
+                        variable=self.var_cookie_source, value="auto").pack(side="left")
+        ttk.Radiobutton(self.cookie_inner, text="Use cookie file",
+                        variable=self.var_cookie_source, value="file",
+                        command=self._on_cookie_source_change).pack(side="left", padx=(8, 0))
+        self.cookie_file_btn = ttk.Button(cookie_frame, text="Browse...",
+                                          command=self._browse_cookie_file, state="disabled")
+        self.cookie_file_btn.grid(row=0, column=1, padx=(4, 0))
+        self.cookie_file_label = ttk.Label(cookie_frame, textvariable=self.var_cookie_file,
+                                           foreground="gray")
+        self.cookie_file_label.grid(row=0, column=2, padx=(4, 0), sticky="w")
+
         btn_frame = ttk.Frame(main)
         btn_frame.pack(fill="x", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="[START] Download", command=self._start)
@@ -1228,6 +1256,34 @@ class DownloaderApp:
         d = self.filedialog.askdirectory(initialdir=self.var_output.get())
         if d:
             self.var_output.set(d)
+
+    def _on_browser_change(self):
+        """Show/hide cookie source controls based on browser selection."""
+        if self.var_browser.get() == "Chrome":
+            self.cookie_inner.grid()
+            self.cookie_file_btn.grid()
+            self.cookie_file_label.grid()
+        else:
+            # Firefox: hide cookie source controls
+            self.cookie_inner.grid_remove()
+            self.cookie_file_btn.grid_remove()
+            self.cookie_file_label.grid_remove()
+
+    def _on_cookie_source_change(self):
+        """Enable/disable cookie file browse button."""
+        if self.var_cookie_source.get() == "file":
+            self.cookie_file_btn.configure(state="normal")
+        else:
+            self.cookie_file_btn.configure(state="disabled")
+            self.var_cookie_file.set("")
+
+    def _browse_cookie_file(self):
+        path = self.filedialog.askopenfilename(
+            title="Select cookies.txt file",
+            filetypes=[("Cookie files", "*.txt"), ("All files", "*.*")],
+        )
+        if path:
+            self.var_cookie_file.set(path)
 
     def _log(self, msg: str):
         self.log_queue.put(msg)
