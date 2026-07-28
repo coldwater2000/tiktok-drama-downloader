@@ -243,6 +243,113 @@ class BrowserBackend:
         raise NotImplementedError
 
 
+# ---------------------------------------------------------------------------
+# Firefox helpers
+# ---------------------------------------------------------------------------
+
+def find_firefox_profile() -> Optional[Path]:
+    """Find the user's default Firefox profile by scanning profiles.ini."""
+    import configparser
+    if is_windows():
+        base = Path(os.environ.get("APPDATA", "")) / "Mozilla" / "Firefox"
+    elif is_macos():
+        base = Path.home() / "Library" / "Application Support" / "Firefox"
+    else:
+        base = Path.home() / ".mozilla" / "firefox"
+
+    ini_path = base / "profiles.ini"
+    if not ini_path.exists():
+        return None
+
+    config = configparser.ConfigParser()
+    config.read(ini_path)
+
+    # First pass: find Default=1 profile
+    for section in config.sections():
+        if section.startswith("Profile"):
+            if config.get(section, "Default", fallback="") == "1":
+                path_str = config.get(section, "Path", fallback="")
+                is_relative = config.getboolean(section, "IsRelative", fallback=True)
+                return (base / path_str) if is_relative else Path(path_str)
+
+    # Second pass: use first Profile section
+    for section in config.sections():
+        if section.startswith("Profile"):
+            path_str = config.get(section, "Path", fallback="")
+            is_relative = config.getboolean(section, "IsRelative", fallback=True)
+            return (base / path_str) if is_relative else Path(path_str)
+
+    return None
+
+
+def find_firefox_binary() -> Optional[str]:
+    """Find the Firefox binary path."""
+    if is_windows():
+        candidates = [
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+        ]
+    elif is_macos():
+        candidates = ["/Applications/Firefox.app/Contents/MacOS/firefox"]
+    else:
+        candidates = ["/usr/bin/firefox", "/usr/lib/firefox/firefox", "/snap/bin/firefox"]
+    for c in candidates:
+        if Path(c).exists():
+            return c
+    return None
+
+
+def is_firefox_running() -> bool:
+    """Check if Firefox is currently running."""
+    try:
+        if is_macos():
+            r = subprocess.run(["pgrep", "-x", "firefox"], capture_output=True, timeout=5)
+            return r.returncode == 0
+        elif is_windows():
+            r = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq firefox.exe", "/NH"],
+                capture_output=True, text=True, timeout=5)
+            return "firefox.exe" in r.stdout.lower()
+        else:
+            r = subprocess.run(["pgrep", "-x", "firefox"], capture_output=True, timeout=5)
+            return r.returncode == 0
+    except Exception:
+        return False
+
+
+def copy_firefox_cookies(dedicated_dir: Path) -> bool:
+    """Copy cookies.sqlite from user's Firefox profile to dedicated profile."""
+    src_profile = find_firefox_profile()
+    if not src_profile or not src_profile.exists():
+        return False
+
+    cookies_src = src_profile / "cookies.sqlite"
+    if not cookies_src.exists():
+        return False
+
+    cookies_dst = dedicated_dir / "cookies.sqlite"
+    cookies_dst.parent.mkdir(parents=True, exist_ok=True)
+
+    # Try sqlite3 backup API first (handles WAL mode, can read while Firefox runs)
+    try:
+        import sqlite3
+        src = sqlite3.connect(str(cookies_src))
+        dst = sqlite3.connect(str(cookies_dst))
+        src.backup(dst)
+        src.close()
+        dst.close()
+        return True
+    except Exception:
+        pass
+
+    # Fallback: direct file copy (may fail if locked)
+    try:
+        shutil.copy2(cookies_src, cookies_dst)
+        return True
+    except Exception:
+        return False
+
+
 class ChromeBackend(BrowserBackend):
     """Chrome browser backend — refactored from existing logic."""
 
@@ -451,6 +558,128 @@ class ChromeBackend(BrowserBackend):
         except Exception as e:
             self.log(f"    [WARN] CDP hook failed, will use fallback: {e}")
             return False
+
+
+class FirefoxBackend(BrowserBackend):
+    """Firefox browser backend using WebExtension for hook injection."""
+
+    DEDICATED_DIR = Path.home() / ".tiktok-drama-downloader" / "firefox-data"
+
+    def get_browser_name(self) -> str:
+        return "Firefox"
+
+    def _resolve_profile(self) -> tuple[Optional[Path], bool, bool]:
+        """Returns (path, is_user_profile, cookies_copied)."""
+        # Firefox doesn't support cookie_file mode in this version
+        if not is_firefox_running():
+            src_profile = find_firefox_profile()
+            if src_profile and src_profile.exists():
+                return src_profile, True, False
+
+        # Firefox running -> use dedicated profile + copy cookies
+        self.DEDICATED_DIR.mkdir(parents=True, exist_ok=True)
+        cookies_copied = copy_firefox_cookies(self.DEDICATED_DIR)
+        return self.DEDICATED_DIR, False, cookies_copied
+
+    def _build_options(self, profile_dir: Optional[Path]):
+        from selenium.webdriver.firefox.options import Options
+        opts = Options()
+        if self.headless:
+            opts.add_argument("--headless")
+        if profile_dir:
+            opts.add_argument("-profile")
+            opts.add_argument(str(profile_dir))
+        if self.proxy:
+            opts.set_preference("network.proxy.type", 1)
+            # Parse proxy URL
+            if "://" in self.proxy:
+                from urllib.parse import urlparse
+                p = urlparse(self.proxy)
+                opts.set_preference("network.proxy.http", p.hostname or "")
+                opts.set_preference("network.proxy.http_port", p.port or 0)
+                opts.set_preference("network.proxy.ssl", p.hostname or "")
+                opts.set_preference("network.proxy.ssl_port", p.port or 0)
+
+        # NOTE: WebExtension is loaded via driver.install_addon() in launch(),
+        # NOT via opts.add_extension() (which doesn't exist in Selenium 4).
+        return opts
+
+    @staticmethod
+    def _pack_extension(ext_dir: Path) -> Optional[Path]:
+        """Pack extension directory into a temporary .xpi file."""
+        import zipfile
+        import tempfile
+        xpi_path = Path(tempfile.mktemp(suffix=".xpi"))
+        try:
+            with zipfile.ZipFile(xpi_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+                for f in ext_dir.rglob("*"):
+                    if f.is_file():
+                        zf.write(f, f.relative_to(ext_dir))
+            return xpi_path
+        except Exception:
+            return None
+
+    def _get_driver_path(self):
+        from webdriver_manager.firefox import GeckoDriverManager
+        return GeckoDriverManager().install()
+
+    def launch(self):
+        from selenium import webdriver
+        from selenium.webdriver.firefox.service import Service
+
+        self.log("[*] Launching Firefox ...")
+
+        # Check Firefox is installed
+        binary = find_firefox_binary()
+        if not binary:
+            raise RuntimeError(
+                "Firefox not found. Please install Firefox or use Chrome instead.\n"
+                "  Download: https://www.mozilla.org/firefox/"
+            )
+
+        profile_dir, is_user_profile, cookies_copied = self._resolve_profile()
+        if profile_dir:
+            if not is_user_profile:
+                self.log(f"    Firefox is running -- using dedicated profile: {profile_dir}")
+                if cookies_copied:
+                    self.log("    [OK] Cookies copied from Firefox (TikTok login available)")
+                else:
+                    self.log("    [WARN] No TikTok login in dedicated profile.")
+                    self.log("           If episodes fail to load, close Firefox and retry.")
+            else:
+                self.log(f"    Using Firefox profile: {profile_dir}")
+
+        self.log("    Preparing geckodriver ...")
+        driver_path = self._get_driver_path()
+
+        opts = self._build_options(profile_dir)
+        service = Service(driver_path)
+
+        driver = webdriver.Firefox(service=service, options=opts)
+
+        # Install WebExtension after launch (Selenium 4: use install_addon, not add_extension)
+        ext_dir = find_extension_dir()
+        if ext_dir:
+            xpi_path = self._pack_extension(ext_dir)
+            if xpi_path:
+                try:
+                    addon_id = driver.install_addon(str(xpi_path), temporary=True)
+                    self.log(f"    WebExtension installed: {addon_id}")
+                except Exception as e:
+                    self.log(f"    [WARN] WebExtension install failed: {e}")
+                finally:
+                    try:
+                        xpi_path.unlink()
+                    except Exception:
+                        pass
+
+        return driver
+
+    def inject_hook(self, driver) -> bool:
+        """No-op: WebExtension loaded at browser startup via install_addon().
+        The content script runs at document_start, hooking fetch before any page script.
+        Returns True (persistent across navigation)."""
+        return True
 
 
 # Backward-compatible module-level aliases (delegate to ChromeBackend)
@@ -1051,8 +1280,10 @@ class DownloaderApp:
             if browser == "Chrome":
                 backend = ChromeBackend(
                     self._log, proxy=proxy, headless=True, cookie_file=cookie_file)
+            elif browser == "Firefox":
+                backend = FirefoxBackend(
+                    self._log, proxy=proxy, headless=True)
             else:
-                # FirefoxBackend added in Task 5
                 backend = ChromeBackend(
                     self._log, proxy=proxy, headless=True, cookie_file=cookie_file)
 
