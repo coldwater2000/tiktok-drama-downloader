@@ -248,7 +248,15 @@ class BrowserBackend:
 # ---------------------------------------------------------------------------
 
 def find_firefox_profile() -> Optional[Path]:
-    """Find the user's default Firefox profile by scanning profiles.ini."""
+    """Find the user's default Firefox profile by scanning profiles.ini.
+
+    Priority:
+    1. [Install*] section's Default= path (Firefox 67+ per-install default)
+    2. [Profile*] section with Default=1
+    3. First [Profile*] section
+    Then verify the chosen profile has cookies.sqlite; if not, scan all
+    profiles for one that does.
+    """
     import configparser
     if is_windows():
         base = Path(os.environ.get("APPDATA", "")) / "Mozilla" / "Firefox"
@@ -264,22 +272,56 @@ def find_firefox_profile() -> Optional[Path]:
     config = configparser.ConfigParser()
     config.read(ini_path)
 
-    # First pass: find Default=1 profile
+    def resolve_profile(path_str: str, is_relative: bool) -> Path:
+        return (base / path_str) if is_relative else Path(path_str)
+
+    # Collect all Profile sections
+    all_profiles: list[Path] = []
+    for section in config.sections():
+        if section.startswith("Profile"):
+            path_str = config.get(section, "Path", fallback="")
+            is_relative = config.getboolean(section, "IsRelative", fallback=True)
+            if path_str:
+                all_profiles.append(resolve_profile(path_str, is_relative))
+
+    candidates: list[Path] = []
+
+    # Priority 1: [Install*] section's Default (Firefox 67+)
+    for section in config.sections():
+        if section.startswith("Install"):
+            default_path = config.get(section, "Default", fallback="")
+            if default_path:
+                # Default is relative to base (e.g. "Profiles/kz1li60b.default-release")
+                p = base / default_path
+                if p.exists():
+                    candidates.append(p)
+
+    # Priority 2: [Profile*] with Default=1
     for section in config.sections():
         if section.startswith("Profile"):
             if config.get(section, "Default", fallback="") == "1":
                 path_str = config.get(section, "Path", fallback="")
                 is_relative = config.getboolean(section, "IsRelative", fallback=True)
-                return (base / path_str) if is_relative else Path(path_str)
+                if path_str:
+                    p = resolve_profile(path_str, is_relative)
+                    if p not in candidates:
+                        candidates.append(p)
 
-    # Second pass: use first Profile section
-    for section in config.sections():
-        if section.startswith("Profile"):
-            path_str = config.get(section, "Path", fallback="")
-            is_relative = config.getboolean(section, "IsRelative", fallback=True)
-            return (base / path_str) if is_relative else Path(path_str)
+    # Priority 3: all other Profile sections (in order)
+    for p in all_profiles:
+        if p not in candidates:
+            candidates.append(p)
 
-    return None
+    if not candidates:
+        return None
+
+    # Verify: prefer a profile that actually has cookies.sqlite
+    for p in candidates:
+        if (p / "cookies.sqlite").exists():
+            return p
+
+    # Fallback: return first candidate even without cookies.sqlite
+    return candidates[0]
 
 
 def find_firefox_binary() -> Optional[str]:
@@ -318,7 +360,12 @@ def is_firefox_running() -> bool:
 
 
 def copy_firefox_cookies(dedicated_dir: Path) -> bool:
-    """Copy cookies.sqlite from user's Firefox profile to dedicated profile."""
+    """Copy cookies.sqlite from user's Firefox profile to dedicated profile.
+
+    Uses shutil.copy2 for reliable copying while Firefox is running.
+    Also copies cookies.sqlite-wal (WAL journal) if present to ensure
+    all recent cookies are included.
+    """
     src_profile = find_firefox_profile()
     if not src_profile or not src_profile.exists():
         return False
@@ -330,21 +377,18 @@ def copy_firefox_cookies(dedicated_dir: Path) -> bool:
     cookies_dst = dedicated_dir / "cookies.sqlite"
     cookies_dst.parent.mkdir(parents=True, exist_ok=True)
 
-    # Try sqlite3 backup API first (handles WAL mode, can read while Firefox runs)
-    try:
-        import sqlite3
-        src = sqlite3.connect(str(cookies_src))
-        dst = sqlite3.connect(str(cookies_dst))
-        src.backup(dst)
-        src.close()
-        dst.close()
-        return True
-    except Exception:
-        pass
-
-    # Fallback: direct file copy (may fail if locked)
+    # Copy cookies.sqlite (and WAL journal if present) via direct file copy.
+    # shutil.copy2 is faster and avoids SQLite locking issues when Firefox
+    # is running. The WAL file ensures cookies written but not yet
+    # checkpointed are included.
     try:
         shutil.copy2(cookies_src, cookies_dst)
+
+        # Copy WAL journal if it exists
+        wal_src = src_profile / "cookies.sqlite-wal"
+        if wal_src.exists():
+            shutil.copy2(wal_src, dedicated_dir / "cookies.sqlite-wal")
+
         return True
     except Exception:
         return False
