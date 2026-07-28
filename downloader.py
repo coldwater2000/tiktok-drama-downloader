@@ -30,17 +30,6 @@ APP_VERSION = "1.0.0"
 
 DEFAULT_PROXY = "http://127.0.0.1:7890"  # ClashX default; set to "" to disable
 
-# Chrome user-data dirs (re-uses your logged-in TikTok session when Chrome is NOT running)
-CHROME_USER_DATA_DIRS = {
-    "win32": Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Google/Chrome/User Data",
-    "darwin": Path.home() / "Library/Application Support/Google/Chrome",
-    "linux": Path.home() / ".config/google-chrome",
-}
-
-# Dedicated Chrome profile used when the user's main Chrome is running
-# (avoids "DevToolsActivePort file doesn't exist" caused by SingletonLock conflict)
-DEDICATED_CHROME_DIR = Path.home() / ".tiktok-drama-downloader" / "chrome-data"
-
 # Extra PATH entries to search for ffmpeg / yt-dlp
 EXTRA_PATHS = {
     "win32": [str(Path.home() / "scoop/shims"), r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin"],
@@ -90,108 +79,6 @@ def is_windows() -> bool:
 
 def is_macos() -> bool:
     return sys.platform == "darwin"
-
-
-def get_chrome_user_data_dir() -> Optional[Path]:
-    """Return the user's main Chrome profile dir (may be None if not found)."""
-    return CHROME_USER_DATA_DIRS.get(sys.platform)
-
-
-def is_chrome_running() -> bool:
-    """Check if Chrome is currently running (would lock the profile dir)."""
-    try:
-        if is_macos():
-            r = subprocess.run(["pgrep", "-x", "Google Chrome"],
-                               capture_output=True, timeout=5)
-            return r.returncode == 0
-        elif is_windows():
-            r = subprocess.run(
-                ["tasklist", "/FI", "IMAGENAME eq chrome.exe", "/NH"],
-                capture_output=True, text=True, timeout=5)
-            return "chrome.exe" in r.stdout.lower()
-        else:
-            r = subprocess.run(["pgrep", "-x", "chrome", "-o"],
-                               capture_output=True, timeout=5)
-            return r.returncode == 0
-    except Exception:
-        return False
-
-
-def copy_chrome_cookies_to_dedicated(dedicated_dir: Path) -> bool:
-    """Copy cookies from the user's Chrome profile to the dedicated profile.
-
-    When Chrome is running we can't reuse the user's profile dir (SingletonLock),
-    but we CAN copy their Cookies database to our dedicated dir. Chrome's cookie
-    encryption key lives in the OS keychain (macOS) or DPAPI (Windows), not in
-    the profile dir, so the copied cookies remain decryptable.
-
-    Returns True if cookies were successfully copied.
-    """
-    user_dir = get_chrome_user_data_dir()
-    if not user_dir or not user_dir.exists():
-        return False
-
-    copied = False
-
-    # 1. Copy Local State (contains os_crypt encryption config)
-    local_state_src = user_dir / "Local State"
-    if local_state_src.exists():
-        try:
-            shutil.copy2(local_state_src, dedicated_dir / "Local State")
-        except Exception:
-            pass
-
-    # 2. Find and copy the Cookies file
-    #    Chrome 114+: Default/Network/Cookies
-    #    Chrome <114: Default/Cookies
-    #    Also check "Profile 1", etc. for multi-profile users
-    candidate_profiles = ["Default", "Profile 1", "Profile 2", "Profile 3"]
-    cookie_rel_paths = ["Network/Cookies", "Cookies"]  # Chrome 114+ first
-
-    for profile_name in candidate_profiles:
-        profile_dir = user_dir / profile_name
-        if not profile_dir.exists():
-            continue
-        for rel in cookie_rel_paths:
-            cookie_src = profile_dir / rel
-            if not cookie_src.exists():
-                continue
-            cookie_dst = dedicated_dir / profile_name / rel
-            cookie_dst.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                shutil.copy2(cookie_src, cookie_dst)
-                # Also copy SQLite sidecar files (-wal, -shm, -journal)
-                for suffix in ("-wal", "-shm", "-journal"):
-                    sidecar = cookie_src.with_name(cookie_src.name + suffix)
-                    if sidecar.exists():
-                        shutil.copy2(
-                            sidecar,
-                            cookie_dst.with_name(cookie_dst.name + suffix),
-                        )
-                copied = True
-                break
-            except Exception:
-                continue
-        if copied:
-            break
-
-    return copied
-
-
-def resolve_chrome_user_data_dir() -> tuple[Optional[Path], bool, bool]:
-    """Decide which Chrome user-data-dir to use.
-
-    Returns (path, is_user_profile, cookies_copied):
-      - If Chrome is NOT running: use the user's main profile (has TikTok login).
-      - If Chrome IS running: use a dedicated dir to avoid SingletonLock conflict,
-        and copy cookies from the user's profile so TikTok login is available.
-    """
-    user_dir = get_chrome_user_data_dir()
-    if user_dir and user_dir.exists() and not is_chrome_running():
-        return user_dir, True, False
-    DEDICATED_CHROME_DIR.mkdir(parents=True, exist_ok=True)
-    cookies_copied = copy_chrome_cookies_to_dedicated(DEDICATED_CHROME_DIR)
-    return DEDICATED_CHROME_DIR, False, cookies_copied
 
 
 def find_executable(name: str) -> Optional[str]:
@@ -265,6 +152,62 @@ def parse_netscape_cookies(text: str) -> list[dict]:
     return cookies
 
 
+def find_extension_dir() -> Optional[Path]:
+    """Find the Firefox WebExtension directory (works in dev and PyInstaller modes)."""
+    if getattr(sys, 'frozen', False):
+        # PyInstaller bundle
+        base = Path(sys._MEIPASS)
+    else:
+        # Dev mode
+        base = Path(__file__).parent
+    ext_dir = base / "extension"
+    return ext_dir if ext_dir.exists() else None
+
+
+def fetch_hook_script() -> str:
+    """JavaScript that hooks fetch + XHR to capture episode list API responses."""
+    return r"""
+    (function() {
+        window.__captured_bodies = [];
+        window.__api_urls = [];
+        const origFetch = window.fetch;
+        window.fetch = function(...args) {
+            const url = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
+            if (url.includes('/api/drama/episode/item_list/')) {
+                window.__api_urls.push(url);
+            }
+            const promise = origFetch.apply(this, args);
+            if (url.includes('/api/drama/episode/item_list/')) {
+                promise.then(async (resp) => {
+                    try {
+                        const txt = await resp.clone().text();
+                        window.__captured_bodies.push(txt);
+                    } catch (e) {}
+                }).catch(() => {});
+            }
+            return promise;
+        };
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url) {
+            this.__tkUrl = url;
+            return origOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function(...args) {
+            if (this.__tkUrl && this.__tkUrl.includes('/api/drama/episode/item_list/')) {
+                this.addEventListener('load', () => {
+                    if (this.responseText) {
+                        window.__captured_bodies.push(this.responseText);
+                        window.__api_urls.push(this.__tkUrl);
+                    }
+                });
+            }
+            return origSend.apply(this, args);
+        };
+    })();
+    """
+
+
 def sanitize_filename(name: str) -> str:
     forbidden = '<>:"/\\|?*'
     for ch in forbidden:
@@ -274,84 +217,127 @@ def sanitize_filename(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Drama discovery (Selenium + JS fetch hook)
+# Browser backend abstraction
 # ---------------------------------------------------------------------------
 
-class DramaFinder:
-    """Find TikTok drama info via Selenium-driven Chrome."""
+class BrowserBackend:
+    """Abstract base class for browser-specific operations."""
 
     def __init__(self, log: Callable[[str], None], proxy: Optional[str] = None,
-                 headless: bool = True):
+                 headless: bool = True, cookie_file: Optional[str] = None):
         self.log = log
         self.proxy = proxy
         self.headless = headless
+        self.cookie_file = cookie_file
 
-    def find_drama(self, video_url: str) -> DramaInfo:
-        from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
-        from selenium.webdriver.chrome.service import Service
-        from webdriver_manager.chrome import ChromeDriverManager
-        from selenium.common.exceptions import SessionNotCreatedException
+    def launch(self):
+        """Start the browser and return a webdriver instance. Cookies injected if cookie_file set."""
+        raise NotImplementedError
 
-        self.log("[*] Launching Chrome ...")
+    def inject_hook(self, driver) -> bool:
+        """Inject the fetch hook. Returns True if persistent (survives navigation)."""
+        raise NotImplementedError
 
-        user_data_dir, is_user_profile, cookies_copied = resolve_chrome_user_data_dir()
-        if user_data_dir:
-            if not is_user_profile:
-                self.log(f"    Chrome is running — using dedicated profile: {user_data_dir}")
-                if cookies_copied:
-                    self.log("    [OK] Cookies copied from Chrome (TikTok login available)")
-                else:
-                    self.log("    [WARN] No TikTok login in dedicated profile.")
-                    self.log("           If episodes fail to load, close Chrome and retry.")
+    def get_browser_name(self) -> str:
+        """Human-readable browser name for logging."""
+        raise NotImplementedError
+
+
+class ChromeBackend(BrowserBackend):
+    """Chrome browser backend — refactored from existing logic."""
+
+    CHROME_USER_DATA_DIRS = {
+        "win32": Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Google/Chrome/User Data",
+        "darwin": Path.home() / "Library/Application Support/Google/Chrome",
+        "linux": Path.home() / ".config/google-chrome",
+    }
+    DEDICATED_DIR = Path.home() / ".tiktok-drama-downloader" / "chrome-data"
+
+    def get_browser_name(self) -> str:
+        return "Chrome"
+
+    @classmethod
+    def _get_user_data_dir(cls) -> Optional[Path]:
+        return cls.CHROME_USER_DATA_DIRS.get(sys.platform)
+
+    @classmethod
+    def is_running(cls) -> bool:
+        try:
+            if is_macos():
+                r = subprocess.run(["pgrep", "-x", "Google Chrome"],
+                                   capture_output=True, timeout=5)
+                return r.returncode == 0
+            elif is_windows():
+                r = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq chrome.exe", "/NH"],
+                    capture_output=True, text=True, timeout=5)
+                return "chrome.exe" in r.stdout.lower()
             else:
-                self.log(f"    Using Chrome profile: {user_data_dir}")
-        else:
-            self.log("    [WARN] No Chrome profile found; please log in to TikTok first")
+                r = subprocess.run(["pgrep", "-x", "chrome", "-o"],
+                                   capture_output=True, timeout=5)
+                return r.returncode == 0
+        except Exception:
+            return False
 
-        self.log("    Preparing ChromeDriver ...")
-        driver_path = ChromeDriverManager().install()
+    @classmethod
+    def _copy_cookies_to_dedicated(cls, dedicated_dir: Path) -> bool:
+        user_dir = cls._get_user_data_dir()
+        if not user_dir or not user_dir.exists():
+            return False
 
-        # Try up to 3 times: Chrome sometimes fails to start on first attempt
-        last_err = None
-        for attempt in range(3):
-            opts = self._build_chrome_options(user_data_dir)
-            service = Service(driver_path)
+        copied = False
+        local_state_src = user_dir / "Local State"
+        if local_state_src.exists():
             try:
-                driver = webdriver.Chrome(service=service, options=opts)
+                shutil.copy2(local_state_src, dedicated_dir / "Local State")
+            except Exception:
+                pass
+
+        candidate_profiles = ["Default", "Profile 1", "Profile 2", "Profile 3"]
+        cookie_rel_paths = ["Network/Cookies", "Cookies"]
+
+        for profile_name in candidate_profiles:
+            profile_dir = user_dir / profile_name
+            if not profile_dir.exists():
+                continue
+            for rel in cookie_rel_paths:
+                cookie_src = profile_dir / rel
+                if not cookie_src.exists():
+                    continue
+                cookie_dst = dedicated_dir / profile_name / rel
+                cookie_dst.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    return self._impl(driver, video_url)
-                finally:
-                    try:
-                        driver.quit()
-                    except Exception:
-                        pass
-            except SessionNotCreatedException as e:
-                last_err = e
-                self.log(f"    [Retry {attempt+1}/3] Chrome start failed: {str(e)[:80]}")
-                # On retry, fall back to dedicated dir to avoid profile lock
-                if is_user_profile:
-                    user_data_dir = DEDICATED_CHROME_DIR
-                    user_data_dir.mkdir(parents=True, exist_ok=True)
-                    is_user_profile = False
-                    cookies_copied = copy_chrome_cookies_to_dedicated(user_data_dir)
-                    self.log("    Switching to dedicated profile (Chrome may be locking the profile)")
-                time.sleep(2)
-            except Exception as e:
-                last_err = e
-                self.log(f"    [Retry {attempt+1}/3] Error: {str(e)[:80]}")
-                time.sleep(2)
+                    shutil.copy2(cookie_src, cookie_dst)
+                    for suffix in ("-wal", "-shm", "-journal"):
+                        sidecar = cookie_src.with_name(cookie_src.name + suffix)
+                        if sidecar.exists():
+                            shutil.copy2(
+                                sidecar,
+                                cookie_dst.with_name(cookie_dst.name + suffix),
+                            )
+                    copied = True
+                    break
+                except Exception:
+                    continue
+            if copied:
+                break
+        return copied
 
-        raise RuntimeError(
-            f"Failed to launch Chrome after 3 attempts.\n"
-            f"Last error: {last_err}\n\n"
-            f"Try these fixes:\n"
-            f"  1. Close all Chrome windows and retry\n"
-            f"  2. Make sure Chrome is installed\n"
-            f"  3. Check your proxy settings"
-        )
+    def _resolve_profile(self) -> tuple[Optional[Path], bool, bool]:
+        """Returns (path, is_user_profile, cookies_copied)."""
+        if self.cookie_file:
+            # Cookie file mode: always use dedicated profile (no SQLite copy needed)
+            self.DEDICATED_DIR.mkdir(parents=True, exist_ok=True)
+            return self.DEDICATED_DIR, False, False
 
-    def _build_chrome_options(self, user_data_dir: Optional[Path]):
+        user_dir = self._get_user_data_dir()
+        if user_dir and user_dir.exists() and not self.is_running():
+            return user_dir, True, False
+        self.DEDICATED_DIR.mkdir(parents=True, exist_ok=True)
+        cookies_copied = self._copy_cookies_to_dedicated(self.DEDICATED_DIR)
+        return self.DEDICATED_DIR, False, cookies_copied
+
+    def _build_options(self, user_data_dir: Optional[Path]):
         from selenium.webdriver.chrome.options import Options
         opts = Options()
         if self.headless:
@@ -376,20 +362,161 @@ class DramaFinder:
             opts.add_argument(f"--proxy-server={self.proxy}")
         return opts
 
-    def _impl(self, driver, video_url: str) -> DramaInfo:
-        # Inject fetch hook via CDP BEFORE navigating.
-        # CDP's addScriptToEvaluateOnNewDocument runs before any page script
-        # and survives navigation/refresh (unlike execute_script which is lost).
-        self.log("[*] Injecting fetch hook via CDP ...")
-        hook_script = self._fetch_hook_script()
-        use_cdp = False
+    def _get_driver_path(self):
+        from webdriver_manager.chrome import ChromeDriverManager
+        return ChromeDriverManager().install()
+
+    def launch(self):
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service
+        from selenium.common.exceptions import SessionNotCreatedException
+
+        self.log("[*] Launching Chrome ...")
+
+        user_data_dir, is_user_profile, cookies_copied = self._resolve_profile()
+        if user_data_dir:
+            if not is_user_profile:
+                self.log(f"    Chrome is running — using dedicated profile: {user_data_dir}")
+                if cookies_copied:
+                    self.log("    [OK] Cookies copied from Chrome (TikTok login available)")
+                else:
+                    self.log("    [WARN] No TikTok login in dedicated profile.")
+                    self.log("           If episodes fail to load, close Chrome and retry.")
+            else:
+                self.log(f"    Using Chrome profile: {user_data_dir}")
+        else:
+            self.log("    [WARN] No Chrome profile found; please log in to TikTok first")
+
+        self.log("    Preparing ChromeDriver ...")
+        driver_path = self._get_driver_path()
+
+        opts = self._build_options(user_data_dir)
+        service = Service(driver_path)
+
+        try:
+            driver = webdriver.Chrome(service=service, options=opts)
+        except SessionNotCreatedException:
+            if is_user_profile:
+                self.log("    Switching to dedicated profile (Chrome may be locking the profile)")
+                user_data_dir = self.DEDICATED_DIR
+                user_data_dir.mkdir(parents=True, exist_ok=True)
+                if not self.cookie_file:
+                    self._copy_cookies_to_dedicated(user_data_dir)
+                opts = self._build_options(user_data_dir)
+                driver = webdriver.Chrome(service=service, options=opts)
+            else:
+                raise
+
+        # Cookie file mode: inject cookies from file
+        if self.cookie_file:
+            self._inject_cookie_file(driver)
+
+        return driver
+
+    def _inject_cookie_file(self, driver):
+        """Parse Netscape cookies.txt and inject via driver.add_cookie()."""
+        try:
+            with open(self.cookie_file, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception as e:
+            self.log(f"    [WARN] Failed to read cookie file: {e}")
+            return
+
+        cookies = parse_netscape_cookies(text)
+        if not cookies:
+            self.log(f"    [WARN] No cookies parsed from {self.cookie_file}")
+            return
+
+        # Must be on a page before add_cookie works
+        driver.get("https://www.tiktok.com/")
+        time.sleep(2)
+
+        injected = 0
+        for cookie in cookies:
+            try:
+                driver.add_cookie(cookie)
+                injected += 1
+            except Exception:
+                continue
+        self.log(f"    [OK] Injected {injected}/{len(cookies)} cookies from file")
+
+    def inject_hook(self, driver) -> bool:
+        """Inject fetch hook via CDP. Returns True if persistent."""
+        hook_script = fetch_hook_script()
         try:
             driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
                 'source': hook_script
             })
-            use_cdp = True
+            return True
         except Exception as e:
             self.log(f"    [WARN] CDP hook failed, will use fallback: {e}")
+            return False
+
+
+# Backward-compatible module-level aliases (delegate to ChromeBackend)
+def is_chrome_running() -> bool:
+    return ChromeBackend.is_running()
+
+def copy_chrome_cookies_to_dedicated(dedicated_dir: Path) -> bool:
+    return ChromeBackend._copy_cookies_to_dedicated(dedicated_dir)
+
+def resolve_chrome_user_data_dir() -> tuple[Optional[Path], bool, bool]:
+    # Note: this legacy function doesn't have cookie_file context;
+    # for cookie_file mode use ChromeBackend._resolve_profile() directly
+    user_dir = ChromeBackend._get_user_data_dir()
+    if user_dir and user_dir.exists() and not ChromeBackend.is_running():
+        return user_dir, True, False
+    ChromeBackend.DEDICATED_DIR.mkdir(parents=True, exist_ok=True)
+    cookies_copied = ChromeBackend._copy_cookies_to_dedicated(ChromeBackend.DEDICATED_DIR)
+    return ChromeBackend.DEDICATED_DIR, False, cookies_copied
+
+def get_chrome_user_data_dir() -> Optional[Path]:
+    return ChromeBackend._get_user_data_dir()
+
+
+# ---------------------------------------------------------------------------
+# Drama discovery (Selenium + JS fetch hook)
+# ---------------------------------------------------------------------------
+
+class DramaFinder:
+    """Find TikTok drama info via Selenium-driven browser."""
+
+    def __init__(self, log: Callable[[str], None], backend: BrowserBackend):
+        self.log = log
+        self.backend = backend
+
+    def find_drama(self, video_url: str) -> DramaInfo:
+        self.log(f"[*] Launching {self.backend.get_browser_name()} ...")
+
+        last_err = None
+        for attempt in range(3):
+            try:
+                driver = self.backend.launch()
+                try:
+                    return self._impl(driver, video_url)
+                finally:
+                    try:
+                        driver.quit()
+                    except Exception:
+                        pass
+            except Exception as e:
+                last_err = e
+                self.log(f"    [Retry {attempt+1}/3] {str(e)[:80]}")
+                time.sleep(2)
+
+        raise RuntimeError(
+            f"Failed to launch {self.backend.get_browser_name()} after 3 attempts.\n"
+            f"Last error: {last_err}\n\n"
+            f"Try these fixes:\n"
+            f"  1. Close all browser windows and retry\n"
+            f"  2. Make sure the browser is installed\n"
+            f"  3. Check your proxy settings"
+        )
+
+    def _impl(self, driver, video_url: str) -> DramaInfo:
+        # Inject fetch hook via backend (CDP for Chrome, no-op for Firefox)
+        self.log("[*] Injecting fetch hook ...")
+        persistent = self.backend.inject_hook(driver)
 
         self.log(f"[*] Opening video page: {video_url}")
         driver.set_page_load_timeout(60)
@@ -398,11 +525,11 @@ class DramaFinder:
         self.log("    Waiting for JS ...")
         time.sleep(12)
 
-        # Fallback: inject via execute_script + refresh if CDP unavailable
-        if not use_cdp:
+        # Fallback: inject via execute_script + refresh if hook not persistent
+        if not persistent:
             self.log("    [FALLBACK] Injecting hook via execute_script + refresh ...")
             try:
-                driver.execute_script(hook_script)
+                driver.execute_script(fetch_hook_script())
                 driver.refresh()
                 time.sleep(10)
             except Exception as e:
@@ -415,7 +542,7 @@ class DramaFinder:
         if not drama:
             raise RuntimeError(
                 "Failed to extract dramaID. Make sure the URL is correct and "
-                "you are logged into TikTok in Chrome."
+                "you are logged into TikTok."
             )
 
         self.log(f"[OK] Drama detected: {drama.name}")
@@ -464,65 +591,15 @@ class DramaFinder:
             raise RuntimeError("No episodes captured. Check login state and network.")
         return drama
 
-    @staticmethod
-    def _fetch_hook_script() -> str:
-        """JavaScript that hooks fetch + XHR to capture episode list API responses."""
-        return r"""
-        (function() {
-            window.__captured_bodies = [];
-            window.__api_urls = [];
-            const origFetch = window.fetch;
-            window.fetch = function(...args) {
-                const url = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
-                if (url.includes('/api/drama/episode/item_list/')) {
-                    window.__api_urls.push(url);
-                }
-                const promise = origFetch.apply(this, args);
-                if (url.includes('/api/drama/episode/item_list/')) {
-                    promise.then(async (resp) => {
-                        try {
-                            const txt = await resp.clone().text();
-                            window.__captured_bodies.push(txt);
-                        } catch (e) {}
-                    }).catch(() => {});
-                }
-                return promise;
-            };
-            const origOpen = XMLHttpRequest.prototype.open;
-            const origSend = XMLHttpRequest.prototype.send;
-            XMLHttpRequest.prototype.open = function(method, url) {
-                this.__tkUrl = url;
-                return origOpen.apply(this, arguments);
-            };
-            XMLHttpRequest.prototype.send = function(...args) {
-                if (this.__tkUrl && this.__tkUrl.includes('/api/drama/episode/item_list/')) {
-                    this.addEventListener('load', () => {
-                        if (this.responseText) {
-                            window.__captured_bodies.push(this.responseText);
-                            window.__api_urls.push(this.__tkUrl);
-                        }
-                    });
-                }
-                return origSend.apply(this, args);
-            };
-        })();
-        """
-
     def _fetch_remaining_episodes(self, driver, api_url: str,
                                   items: list, total: int) -> list:
-        """Fetch remaining episodes via API cursor pagination.
-
-        TikTok returns ~24 episodes per page with hasMore + cursor.
-        We call the same API with an updated cursor from within the page
-        context (cookies are included automatically, same-origin).
-        """
+        """Fetch remaining episodes via API cursor pagination."""
         from urllib.parse import urlparse, parse_qs, urlencode
 
         parsed = urlparse(api_url)
         params = {k: v[0] if isinstance(v, list) else v
                   for k, v in parse_qs(parsed.query).items()}
 
-        # Get cursor + hasMore from the last captured response
         last_cursor = len(items)
         has_more = True
         try:
@@ -566,7 +643,6 @@ class DramaFinder:
                 if not new_items:
                     break
                 items.extend(new_items)
-                # Update cursor: use API value if present, else advance by page size
                 new_cursor = data.get("cursor")
                 last_cursor = int(new_cursor) if new_cursor is not None else (last_cursor + len(new_items))
                 has_more = data.get("hasMore", False)
@@ -597,7 +673,6 @@ class DramaFinder:
             return {}
 
     def _parse_drama_info(self, data: dict, video_url: str) -> Optional[DramaInfo]:
-        # Find dramaInfo recursively
         def walk(obj) -> Optional[dict]:
             if isinstance(obj, dict):
                 if "dramaInfo" in obj:
@@ -849,6 +924,11 @@ class DownloaderApp:
         self.var_proxy = tk.StringVar(value=DEFAULT_PROXY)
         self.var_output = tk.StringVar(value=str(self._default_output_dir()))
 
+        # Temporary GUI variables (full UI added in Task 7)
+        self.var_browser = tk.StringVar(value="Chrome")
+        self.var_cookie_source = tk.StringVar(value="auto")
+        self.var_cookie_file = tk.StringVar(value="")
+
         self._build_ui()
 
     @staticmethod
@@ -957,7 +1037,26 @@ class DownloaderApp:
         try:
             self._log("=" * 60)
             self._log(f"[TARGET] {url}")
-            finder = DramaFinder(self._log, proxy=proxy)
+
+            # Create backend (ChromeBackend for now; Firefox added in Task 5/7)
+            browser = self.var_browser.get()
+            cookie_source = self.var_cookie_source.get()
+            cookie_file = None
+            cookies_from_browser = "chrome"
+
+            if browser == "Chrome" and cookie_source == "file":
+                cookie_file = self.var_cookie_file.get().strip() or None
+                cookies_from_browser = None
+
+            if browser == "Chrome":
+                backend = ChromeBackend(
+                    self._log, proxy=proxy, headless=True, cookie_file=cookie_file)
+            else:
+                # FirefoxBackend added in Task 5
+                backend = ChromeBackend(
+                    self._log, proxy=proxy, headless=True, cookie_file=cookie_file)
+
+            finder = DramaFinder(self._log, backend=backend)
             drama = finder.find_drama(url)
             self._log(f"[INFO] {drama.name} - {drama.total_episodes} episodes total, {len(drama.episodes)} captured")
 
@@ -980,7 +1079,9 @@ class DownloaderApp:
             drama_dir.mkdir(parents=True, exist_ok=True)
             self._log(f"[INFO] Output: {drama_dir}")
 
-            dl = EpisodeDownloader(self._log, proxy=proxy)
+            dl = EpisodeDownloader(self._log, proxy=proxy,
+                                   cookies_from_browser=cookies_from_browser,
+                                   cookie_file=cookie_file)
             ok_count, fail_count = 0, 0
             for ep in selected:
                 result = dl.download_episode(ep, drama_dir, drama.author)
