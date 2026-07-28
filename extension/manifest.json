@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "TikTok Drama Hook",
+  "version": "1.0",
+  "description": "Injects fetch hook to capture TikTok drama episode API responses",
+  "content_scripts": [
+    {
+      "matches": ["*://*.tiktok.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}
