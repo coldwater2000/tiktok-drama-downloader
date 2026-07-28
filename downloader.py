@@ -238,6 +238,33 @@ def parse_episode_range(text: str, max_episodes: int = 1000) -> list[int]:
     return sorted(episodes)
 
 
+def parse_netscape_cookies(text: str) -> list[dict]:
+    """Parse Netscape cookies.txt format into Selenium add_cookie dicts.
+
+    Format: tab-separated fields per line:
+      domain  include_subdomain  path  secure  expiry  name  value
+
+    Lines starting with # are comments. Blank lines are skipped.
+    """
+    cookies: list[dict] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, _include_sub, path, secure, _expiry, name, value = parts[:7]
+        cookies.append({
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": path,
+            "secure": secure.upper() == "TRUE",
+        })
+    return cookies
+
+
 def sanitize_filename(name: str) -> str:
     forbidden = '<>:"/\\|?*'
     for ch in forbidden:
