@@ -948,10 +948,12 @@ class EpisodeDownloader:
     """Download single episodes with the hevc-silent fix."""
 
     def __init__(self, log: Callable[[str], None], proxy: Optional[str] = None,
-                 cookies_from_browser: Optional[str] = "chrome"):
+                 cookies_from_browser: Optional[str] = "chrome",
+                 cookie_file: Optional[str] = None):
         self.log = log
         self.proxy = proxy
         self.cookies_from_browser = cookies_from_browser
+        self.cookie_file = cookie_file
         self._yt = None
 
     @property
@@ -1049,7 +1051,9 @@ class EpisodeDownloader:
             "proxy": self.proxy,
             "extract_flat": False,
         }
-        if self.cookies_from_browser:
+        if self.cookie_file:
+            opts["cookiefile"] = self.cookie_file
+        elif self.cookies_from_browser:
             opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
         try:
             with self.yt.YoutubeDL(opts) as ydl:
@@ -1069,7 +1073,9 @@ class EpisodeDownloader:
             "noprogress": True,
             "no_part": True,
         }
-        if self.cookies_from_browser:
+        if self.cookie_file:
+            opts["cookiefile"] = self.cookie_file
+        elif self.cookies_from_browser:
             opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
         try:
             with self.yt.YoutubeDL(opts) as ydl:
