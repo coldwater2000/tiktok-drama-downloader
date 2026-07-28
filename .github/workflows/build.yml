@@ -69,6 +69,7 @@ jobs:
             --collect-all yt_dlp `
             --collect-all selenium `
             --collect-all webdriver_manager `
+            --add-data "extension;extension" `
             downloader.py
 
           if (-not (Test-Path "dist/TikTokDramaDownloader.exe")) {
@@ -97,6 +98,7 @@ jobs:
             --collect-all yt_dlp \
             --collect-all selenium \
             --collect-all webdriver_manager \
+            --add-data "extension:extension" \
             downloader.py
 
           if [ ! -d "dist/TikTokDramaDownloader.app" ]; then

@@ -59,6 +59,7 @@ python3 -m PyInstaller \
     --collect-all yt_dlp \
     --collect-all selenium \
     --collect-all webdriver_manager \
+    --add-data "extension:extension" \
     downloader.py
 
 # Verify
