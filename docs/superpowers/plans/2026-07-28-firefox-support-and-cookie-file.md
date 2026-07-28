@@ -1289,13 +1289,8 @@ class FirefoxBackend(BrowserBackend):
                 opts.set_preference("network.proxy.ssl", p.hostname or "")
                 opts.set_preference("network.proxy.ssl_port", p.port or 0)
 
-        # Load WebExtension for hook injection
-        ext_dir = find_extension_dir()
-        if ext_dir:
-            xpi_path = self._pack_extension(ext_dir)
-            if xpi_path:
-                opts.add_extension(str(xpi_path))
-
+        # NOTE: WebExtension is loaded via driver.install_addon() in launch(),
+        # NOT via opts.add_extension() (which doesn't exist in Selenium 4).
         return opts
 
     @staticmethod
@@ -1350,10 +1345,27 @@ class FirefoxBackend(BrowserBackend):
         service = Service(driver_path)
 
         driver = webdriver.Firefox(service=service, options=opts)
+
+        # Install WebExtension after launch (Selenium 4: use install_addon, not add_extension)
+        ext_dir = find_extension_dir()
+        if ext_dir:
+            xpi_path = self._pack_extension(ext_dir)
+            if xpi_path:
+                try:
+                    addon_id = driver.install_addon(str(xpi_path), temporary=True)
+                    self.log(f"    WebExtension installed: {addon_id}")
+                except Exception as e:
+                    self.log(f"    [WARN] WebExtension install failed: {e}")
+                finally:
+                    try:
+                        xpi_path.unlink()
+                    except Exception:
+                        pass
+
         return driver
 
     def inject_hook(self, driver) -> bool:
-        """No-op: WebExtension loaded at browser startup via add_extension().
+        """No-op: WebExtension loaded at browser startup via install_addon().
         The content script runs at document_start, hooking fetch before any page script.
         Returns True (persistent across navigation)."""
         return True
