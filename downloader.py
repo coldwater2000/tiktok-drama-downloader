@@ -82,19 +82,119 @@ def is_macos() -> bool:
     return sys.platform == "darwin"
 
 
+def _tool_cache_dir() -> Path:
+    """Persistent cache for downloaded tools (ffmpeg, etc.)."""
+    d = Path.home() / ".tiktok-drama-downloader" / "bin"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def find_executable(name: str) -> Optional[str]:
+    # 1. PATH
     path = shutil.which(name)
     if path:
         return path
+    # 2. Application cache directory (auto-downloaded tools)
+    cache = _tool_cache_dir() / (f"{name}.exe" if is_windows() else name)
+    if cache.exists():
+        return str(cache)
+    # 3. Windows common install paths
     if is_windows():
-        candidates = [
+        for c in [
             Path("C:/Program Files") / name / f"{name}.exe",
             Path("C:/Program Files (x86)") / name / f"{name}.exe",
-        ]
-        for c in candidates:
+        ]:
             if c.exists():
                 return str(c)
     return None
+
+
+def _download_ffmpeg() -> Optional[str]:
+    """Download a static ffmpeg binary to the tool cache directory.
+
+    Called automatically when ffmpeg is needed but not found on PATH.
+    Downloads once, cached permanently at ~/.tiktok-drama-downloader/bin/.
+    Returns the path on success, None on failure.
+    """
+    import platform
+    import urllib.request
+    import zipfile
+    import io
+    import tempfile
+    import stat
+
+    cache_dir = _tool_cache_dir()
+    exe_name = "ffmpeg.exe" if is_windows() else "ffmpeg"
+    dest = cache_dir / exe_name
+
+    # Already downloaded → skip
+    if dest.exists():
+        return str(dest)
+
+    # Platform-specific download URL
+    if is_macos():
+        # evermeet.cx: standalone static ffmpeg (~20 MB zip, ~50 MB extracted)
+        url = "https://evermeet.cx/ffmpeg/ffmpeg-7.1.1.zip"
+        find_in_zip = lambda name: name == "ffmpeg"
+    elif is_windows():
+        # gyan.dev essentials build (~30 MB zip, ffmpeg.exe only)
+        url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+        find_in_zip = lambda name: name.lower().endswith("/ffmpeg.exe")
+    else:
+        # Linux: assume the user has ffmpeg from the package manager
+        return None
+
+    print(f"[ffmpeg] Downloading static binary (one-time, ~20 MB) ...")
+    print(f"[ffmpeg] URL: {url}")
+
+    try:
+        req = urllib.request.Request(url)
+        req.add_header("User-Agent",
+                       "Mozilla/5.0 (compatible; TikTokDramaDownloader)")
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            data = resp.read()
+
+        if len(data) < 100_000:
+            print(f"[ffmpeg] ERROR: download too small ({len(data)} bytes)")
+            return None
+
+        print(f"[ffmpeg] Downloaded {len(data)//1024//1024} MB, extracting ...")
+
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            names = zf.namelist()
+            member = next((n for n in names if find_in_zip(n)), None)
+            if not member:
+                print(f"[ffmpeg] ERROR: ffmpeg binary not found in archive "
+                      f"(files: {', '.join(names[:5])}...)")
+                return None
+
+            # Extract to a temp file first, then atomically move
+            fd, tmp_path = tempfile.mkstemp()
+            try:
+                with os.fdopen(fd, "wb") as tmpf:
+                    tmpf.write(zf.read(member))
+                shutil.move(tmp_path, str(dest))
+            finally:
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+        # Make executable
+        dest.chmod(dest.stat().st_mode | stat.S_IEXEC)
+
+        size_mb = dest.stat().st_size // 1024 // 1024
+        print(f"[ffmpeg] Ready: {dest} ({size_mb} MB)")
+        return str(dest)
+
+    except Exception as e:
+        print(f"[ffmpeg] Download failed: {e}")
+        # Clean up partial download
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return None
 
 
 def parse_episode_range(text: str, max_episodes: int = 1000) -> list[int]:
@@ -2012,6 +2112,8 @@ class EpisodeDownloader:
     @staticmethod
     def _merge_audio(video: Path, audio_src: Path, output: Path) -> bool:
         ffmpeg = find_executable("ffmpeg")
+        if not ffmpeg:
+            ffmpeg = _download_ffmpeg()
         if not ffmpeg:
             return False
         cmd = [
