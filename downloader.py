@@ -1870,25 +1870,144 @@ class EpisodeDownloader:
             return False
 
     @staticmethod
-    def _probe_audio(video: Path) -> Optional[bool]:
-        """Check if a video file contains a real audio stream.
+    def _probe_audio_python(video: Path) -> Optional[bool]:
+        """Pure-Python MP4 audio track detection via QuickTime box parsing.
 
-        Returns True if ffprobe confirms audio, False if no audio,
-        or None if ffprobe is unavailable (caller should use format
-        metadata instead).
+        Scans the MP4 container's moov→trak→mdia→hdlr hierarchy looking
+        for a track with handler_type 'soun' (audio). No external
+        dependencies — works identically on all platforms.
+
+        Returns True if an audio track is found, False if the file is
+        valid MP4 but has no audio track, or None if the file cannot
+        be parsed (corrupt / non-MP4 / truncated).
         """
-        ffprobe = find_executable("ffprobe")
-        if not ffprobe:
-            return None  # unknown — caller should check format metadata
+        import mmap
+        import struct
+
         try:
-            r = subprocess.run(
-                [ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
-                 "-of", "compact=p=0:nk=0", str(video)],
-                capture_output=True, text=True, timeout=30,
-            )
-            return "audio" in r.stdout
-        except Exception:
-            return False
+            with open(video, "rb") as f:
+                # Don't probe files smaller than a minimal MP4 header
+                f.seek(0, 2)
+                if f.tell() < 32:
+                    return None
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    return EpisodeDownloader._scan_mp4_for_audio(mm)
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _scan_mp4_for_audio(mm) -> Optional[bool]:
+        """Walk MP4 box hierarchy looking for audio handler. Returns
+        True/False/None (same semantics as _probe_audio)."""
+        import struct
+
+        def u32(off):
+            return struct.unpack(">I", mm[off:off + 4])[0]
+
+        def u64(off):
+            return struct.unpack(">Q", mm[off:off + 8])[0]
+
+        def tag(off):
+            return mm[off:off + 4]
+
+        file_size = len(mm)
+
+        # --- locate "moov" box (can be anywhere in the file) ---
+        pos = 0
+        moov_start = moov_end = None
+        while pos + 8 <= file_size:
+            size = u32(pos)
+            box_type = tag(pos + 4)
+            if size == 1:
+                if pos + 16 > file_size:
+                    break
+                size = u64(pos + 8)
+                header = 16
+            else:
+                header = 8
+            if size < header or pos + size > file_size:
+                break
+            if box_type == b"moov":
+                moov_start = pos + header
+                moov_end = pos + size
+                break
+            pos += size
+
+        if moov_start is None:
+            return None  # no moov → not a valid MP4, or fragmented (moof)
+
+        # --- walk moov children recursively looking for hdlr box ---
+        def _walk(start, end, depth=0):
+            """Recurse into box children. Returns True if audio found, None
+            if unknown, False if no audio in this subtree."""
+            off = start
+            while off + 8 <= end:
+                size = u32(off)
+                bt = tag(off + 4)
+                if size == 1:
+                    if off + 16 > end:
+                        break
+                    size = u64(off + 8)
+                    hdr = 16
+                else:
+                    hdr = 8
+                if size < hdr or off + size > end:
+                    break
+
+                if bt == b"hdlr" and off + hdr + 12 <= end:
+                    # hdlr box:
+                    #   version(1) + flags(3) = 4 bytes
+                    #   component_type(4)     = 'mhlr' etc.
+                    #   component_subtype(4)  = 'soun'/'vide'/'subt'
+                    subtype = tag(off + hdr + 8)
+                    if subtype == b"soun":
+                        return True
+
+                # Recurse into container boxes
+                child_start = off + hdr
+                if child_start < off + size:
+                    result = _walk(child_start, off + size, depth + 1)
+                    if result is True:
+                        return True
+
+                off += size
+            return None
+
+        result = _walk(moov_start, moov_end)
+        return False if result is None else True
+
+    @staticmethod
+    def _probe_audio(video: Path) -> Optional[bool]:
+        """Check if a video file contains an audio stream.
+
+        Uses pure-Python MP4 parser first (no dependencies). Falls back
+        to ffprobe if available, then returns None if neither works.
+
+        Returns True if audio confirmed, False if no audio, or None if
+        the check could not be performed (caller should use format
+        metadata / proactive merge).
+        """
+        # Priority 1: Pure Python MP4 parser (zero dependencies)
+        result = EpisodeDownloader._probe_audio_python(video)
+        if result is not None:
+            return result
+
+        # Priority 2: ffprobe if available on the system
+        ffprobe = find_executable("ffprobe")
+        if ffprobe:
+            try:
+                r = subprocess.run(
+                    [ffprobe, "-v", "error", "-show_entries",
+                     "stream=codec_type", "-of", "compact=p=0:nk=0",
+                     str(video)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                return "audio" in r.stdout
+            except Exception:
+                pass
+
+        # Priority 3: Cannot determine
+        return None
 
     @staticmethod
     def _merge_audio(video: Path, audio_src: Path, output: Path) -> bool:
