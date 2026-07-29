@@ -1717,12 +1717,13 @@ class EpisodeDownloader:
                 return None
 
             # ── Audio detection ─────────────────────────────────────────
-            # Strategy (from safest to most lenient):
-            #   1. acodec="none" in metadata → DEFINITELY no audio → merge
-            #   2. hevc/h265 + ffprobe unavailable → CAN'T verify audio →
-            #      proactively merge from h264 (safe: merging won't hurt)
-            #   3. ffprobe available → verify real audio content
-            #   4. non-hevc + ffprobe unavailable → trust metadata
+            # Strategy (all platforms, no external dependencies):
+            #   1. acodec="none" in format metadata → DEFINITELY no audio → merge
+            #   2. hevc/h265 → probe file (pure Python MP4 parser, no ffprobe)
+            #      - no audio track found → merge from h264
+            #      - audio track confirmed → keep as-is (native)
+            #      - probe failed (corrupt file) → merge as precaution
+            #   3. non-hevc → probe file, trust metadata if probe fails
 
             is_hevc = "hevc" in best_vcodec or "h265" in best_vcodec
 
@@ -1732,35 +1733,35 @@ class EpisodeDownloader:
                 self.log("    [INFO] hevc has no audio track (acodec=none); "
                          "extracting from h264 ...")
             elif is_hevc:
-                # Hevc format — audio track may be SILENT (TikTok bug).
-                # Only ffprobe can detect this. If unavailable, merge anyway.
+                # Hevc format — audio track may be missing even if metadata
+                # says "aac" (TikTok serves hevc video-only on some formats).
+                # Pure Python MP4 parser detects actual container contents.
                 probe = self._probe_audio(video_tmp)
                 if probe is None:
-                    # ffprobe unavailable → can't verify audio → merge as
-                    # precaution (h264 variant always has real audio)
+                    # Probe failed (corrupt/truncated file) → merge as precaution
                     needs_merge = True
-                    self.log("    [INFO] hevc format (ffprobe not available); "
+                    self.log("    [INFO] hevc format (cannot probe file); "
                              "proactively merging audio from h264 ...")
                 elif probe:
                     self.log("    [OK] Native audio present")
                     return self._finalize(video_tmp, episode, output_dir)
                 else:
-                    # ffprobe says no real audio → silent track → merge
+                    # Probe says no audio track in container → merge
                     needs_merge = True
-                    self.log("    [WARN] Audio track present but silent; "
+                    self.log("    [WARN] hevc has no audio track; "
                              "extracting from h264 variant ...")
             else:
                 # Non-hevc format with acodec != "none" → likely OK
                 probe = self._probe_audio(video_tmp)
                 if probe is None:
-                    self.log("    [OK] Native audio present (metadata)")
+                    self.log("    [OK] Native audio present (trusting metadata)")
                     return self._finalize(video_tmp, episode, output_dir)
                 elif probe:
                     self.log("    [OK] Native audio present")
                     return self._finalize(video_tmp, episode, output_dir)
                 else:
                     needs_merge = True
-                    self.log("    [WARN] No audio detected; trying h264 ...")
+                    self.log("    [WARN] No audio track detected; trying h264 ...")
 
             # ── Audio merge: download h264 variant, extract audio ──────
             if "hevc" in best_vcodec or "h265" in best_vcodec or best_acodec == "none":
@@ -1796,14 +1797,13 @@ class EpisodeDownloader:
                 # merge (h264 variant always has audio).
                 probe = self._probe_audio(merged_tmp)
                 if probe is False:
-                    # ffprobe explicitly says no audio → merge didn't help
                     self.log("    [FAIL] Merged file still has no audio")
                     if best_acodec == "none":
                         return None
                     self.log("    [WARN] Keeping original")
                     return self._finalize(video_tmp, episode, output_dir)
                 elif probe is None:
-                    # ffprobe unavailable → trust the merge
+                    # Probe unavailable → trust the merge (h264 always has audio)
                     self.log(f"    [OK] Merged: {best['height']}p + aac (merge assumed OK)")
                 else:
                     self.log(f"    [OK] Merged: {best['height']}p + aac")
