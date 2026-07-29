@@ -26,7 +26,7 @@ from typing import Callable, Optional
 # ---------------------------------------------------------------------------
 
 APP_NAME = "TikTok Drama Downloader"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 DEFAULT_PROXY = "http://127.0.0.1:7890"  # ClashX default; set to "" to disable
 
