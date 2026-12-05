@@ -126,7 +126,7 @@ GUI -> Selenium 启动 Chrome（复用 Chrome 的 TikTok 登录态）
      下载视频
      ffprobe 检测 -> 无音频？额外下载 h264 变体，用 ffmpeg 合并音轨
 
-最终输出 -> <输出目录>/<剧名>/Ep<N> <标题> [<视频ID>].mp4
+最终输出 -> <输出目录>/<剧名>/<集数>.mp4
 ```
 
 ## Headless Chrome 说明

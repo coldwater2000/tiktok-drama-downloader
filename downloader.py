@@ -2315,8 +2315,7 @@ class EpisodeDownloader:
 
     @staticmethod
     def _finalize(tmp: Path, episode: EpisodeInfo, output_dir: Path) -> Path:
-        title = sanitize_filename(episode.title or "Episode")
-        final_name = f"Ep{episode.episode_number} {title} [{episode.video_id}].mp4"
+        final_name = f"{episode.episode_number}.mp4"
         final_path = output_dir / final_name
         shutil.move(str(tmp), str(final_path))
         return final_path

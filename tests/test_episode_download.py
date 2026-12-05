@@ -36,5 +36,5 @@ def test_missing_author_uses_direct_cdn_url(tmp_path, monkeypatch):
     result = instance.download_episode(episode, tmp_path, author="")
 
     assert direct_urls == ["https://cdn.example/video.mp4"]
-    assert result is not None and result.exists()
+    assert result is not None and result.name == "1.mp4" and result.exists()
     assert any("using the direct CDN URL" in message for message in logs)

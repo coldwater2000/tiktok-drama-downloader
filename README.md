@@ -126,7 +126,7 @@ then for each requested episode:
      download video
      ffprobe -> no audio? also download best h264 variant, ffmpeg merge audio track
 
-final MP4 -> <output>/<drama name>/Ep<N> <title> [<video_id>].mp4
+final MP4 -> <output>/<drama name>/<episode number>.mp4
 ```
 
 ## Headless Chrome requirement
