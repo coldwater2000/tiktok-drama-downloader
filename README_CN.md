@@ -7,10 +7,10 @@
 ## 功能特性
 
 - 从任意单集链接自动识别整部短剧
-- 集数表达式灵活选择：`1-5`、`1,3,5`、`1-3,7,9-12`、`all`（全部）
+- 可选择指定集数（`1-5`、`1,3,5`、`1-3,7,9-12`）或下载整部短剧
 - 每集保存到以剧名命名的文件夹中
 - 两步音频合并，修复 TikTok 的 hevc 无声视频问题
-- **浏览器支持**：Chrome（默认）或 Firefox — 在界面中选择
+- **浏览器支持**：Firefox（默认）或 Chrome — 在界面中选择
 - **Cookie 文件模式**（Chrome）：使用 Netscape 格式的 cookies.txt 文件，代替自动从浏览器提取
 - 通过 Headless 浏览器拦截 API（TikTok 短剧集数列表接口需要浏览器生成的 X-Bogus 签名）
 - 跨平台：通过 GitHub Actions 自动构建 Windows（.exe）和 macOS（.app）
@@ -86,27 +86,30 @@ PyInstaller 的 `--onefile` 模式将 Python 解释器和所有依赖打包成�
 
 ### 浏览器选择
 
-1. **Chrome**（默认）：自动使用你 Chrome 的 TikTok 登录态
+1. **Firefox**（默认）：自动使用 Firefox 的 TikTok 登录态，需要安装 Firefox。
+   - Firefox 暂不支持 cookie 文件模式。
+
+2. **Chrome**：自动使用你 Chrome 的 TikTok 登录态
    - **自动提取**：从 Chrome profile 读取 cookies（默认，推荐）
    - **使用 cookie 文件**：提供一个 `cookies.txt`（Netscape 格式）文件 — yt-dlp 和 Selenium 都使用它
-
-2. **Firefox**：使用你 Firefox 的 TikTok 登录态。需要已安装 Firefox。
-   - Firefox 暂不支持 cookie 文件模式。
 
 ### 步骤
 
 1. 打开 Chrome 或 Firefox，登录 TikTok（登录态会共享给本工具）
 2. 运行 `TikTokDramaDownloader.exe`（Windows）或 `TikTokDramaDownloader.app`（macOS）
-3. 在界面中选择浏览器和 cookie 来源
-4. 粘贴 TikTok 短剧链接，例如：
+3. 默认选择 Firefox 和下载整部短剧；如有需要，可在界面中修改
+4. 只需输入短剧 ID，或粘贴完整短剧链接：
    ```
-   https://www.tiktok.com/@drama_account/video/7123456789012345678?lang=en
+   xxxxxxxxxxxxxxxxxxxxxxxx
    ```
-4. 集数表达式示例：
+   同时兼容：
+   ```
+   https://www.tiktok.com/shortdrama/episode/xxxxxxxxxxxxxxxxxxxxxxxx/1
+   ```
+4. 选择**指定集数**或**整部短剧**。指定集数时可填写：
    - `1-5` — 下载第 1 到第 5 集
    - `1,3,5` — 下载第 1、3、5 集
    - `1-3,7,9-12` — 混合范围和单集
-   - `all` — 下载全部集数
 5. 如果在中国大陆，代理保持 `http://127.0.0.1:7890`；其他地区留空
 6. 选择输出文件夹
 7. 点击 **下载**，会自动创建以剧名命名的文件夹，每集保存为一个 MP4
@@ -126,7 +129,7 @@ GUI -> Selenium 启动 Chrome（复用 Chrome 的 TikTok 登录态）
      下载视频
      ffprobe 检测 -> 无音频？额外下载 h264 变体，用 ffmpeg 合并音轨
 
-最终输出 -> <输出目录>/<剧名>/Ep<N> <标题> [<视频ID>].mp4
+最终输出 -> <输出目录>/<剧名>/<集数>.mp4
 ```
 
 ## Headless Chrome 说明
@@ -141,8 +144,10 @@ GUI -> Selenium 启动 Chrome（复用 Chrome 的 TikTok 登录态）
 |------|---------|
 | "无法从页面提取 dramaID" | 在 Chrome 中登录 TikTok（需要登录态），然后重试 |
 | "No episodes captured" | 某些 TikTok 变体会拦截 Headless。将代码中 `headless=False` |
+| Firefox 提示 `proxyConnectFailure` | 清空 downloader 的 Proxy 栏以禁用已保存的代理，或启动代理服务并确认端口正确 |
 | 所有下载都报认证错误 | Chrome cookies 过期 — 重新登录并关闭所有 Chrome 窗口 |
 | 找不到 `ffmpeg` / `ffprobe` | 安装 ffmpeg（Windows: 加入 PATH / macOS: `brew install ffmpeg`） |
+| Firefox 启动时提示 GitHub API 速率限制 | 等 GitHub 限流重置后重试，或安装 `geckodriver` 并将其加入 `PATH`。Firefox 版本不变时，驱动缓存会保留一年。 |
 | `.exe` / `.app` 启动慢 | 正常现象 — `--onefile` 每次启动都会解压到临时目录。去掉 `--onefile` 可秒开 |
 | 首次启动下载 ChromeDriver 失败 | 首次运行需要联网。下载后会缓存。也可直接用 Python 源码运行 |
 | macOS 提示 "TikTokDramaDownloader.app 已损坏" | 这是 Gatekeeper 隔离策略。运行：`xattr -cr /path/to/TikTokDramaDownloader.app` |
