@@ -5,6 +5,75 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+def test_normalize_drama_input_accepts_id_and_full_short_drama_url():
+    import downloader
+
+    drama_id = "123456789012345678901234"
+    assert downloader.extract_drama_id(drama_id) == drama_id
+    assert downloader.normalize_drama_input(drama_id) == (
+        "https://www.tiktok.com/shortdrama/episode/"
+        f"{drama_id}/1"
+    )
+
+    url = f"https://www.tiktok.com/shortdrama/episode/{drama_id}/7"
+    assert downloader.extract_drama_id(url) == drama_id
+    assert downloader.normalize_drama_input(url) == url
+
+
+def test_drama_preview_metadata_extracts_title_summary_episode_count_and_thumbnail():
+    import downloader
+
+    finder = downloader.DramaFinder(
+        log=lambda _: None,
+        backend=object(),
+    )
+    data = {
+        "page": {
+            "dramaInfo": {
+                "dramaID": "12345",
+                "dramaName": "Drama preview",
+                "description": "A short drama summary",
+                "totalEpisodes": 12,
+                "cover": {
+                    "urlList": [
+                        "https://example.com/cover.jpg",
+                    ],
+                },
+            },
+        },
+    }
+
+    drama = finder._parse_drama_info(
+        data,
+        "https://www.tiktok.com/shortdrama/episode/12345/1",
+    )
+
+    assert drama is not None
+    assert drama.name == "Drama preview"
+    assert drama.description == "A short drama summary"
+    assert drama.total_episodes == 12
+    assert drama.thumbnail_url == "https://example.com/cover.jpg"
+
+
+def test_write_drama_info_saves_requested_metadata(tmp_path):
+    import downloader
+
+    drama = downloader.DramaInfo(
+        drama_id="12345",
+        name="Saved drama",
+        description="A complete drama summary.",
+        total_episodes=24,
+    )
+
+    info_path = downloader.write_drama_info(tmp_path, drama)
+    content = info_path.read_text(encoding="utf-8")
+
+    assert info_path.name == "info.txt"
+    assert "Title: Saved drama" in content
+    assert "Summary: A complete drama summary." in content
+    assert "Episode count: 24" in content
+
+
 def test_extractor_checks_json_scripts_until_it_finds_drama_data():
     import downloader
 

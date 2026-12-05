@@ -38,6 +38,7 @@ EXTRA_PATHS = {
 }
 
 TIKTOK_DRAMA_API = "https://www.tiktok.com/api/drama/episode/item_list/"
+TIKTOK_SHORT_DRAMA_URL_PREFIX = "https://www.tiktok.com/shortdrama/episode/"
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +61,7 @@ class DramaInfo:
     author: str = ""  # TikTok username (without @)
     description: str = ""
     total_episodes: int = 0
+    thumbnail_url: str = ""
     episodes: list[EpisodeInfo] = field(default_factory=list)
 
     def get_episodes(self, episode_numbers: list[int]) -> list[EpisodeInfo]:
@@ -195,6 +197,72 @@ def _download_ffmpeg() -> Optional[str]:
         except Exception:
             pass
         return None
+
+
+def extract_drama_id(value: str) -> Optional[str]:
+    """Extract the short-drama ID from an ID or a TikTok episode URL."""
+    value = value.strip()
+    if not value:
+        return None
+
+    match = re.search(
+        r"(?:/|^)shortdrama/episode/([^/?#]+)/[^/?#]*(?:[/?#]|$)",
+        value,
+    )
+    if match:
+        return match.group(1)
+
+    if re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        return value
+    return None
+
+
+def normalize_drama_input(value: str) -> Optional[str]:
+    """Convert a drama ID or short-drama URL into a playable episode URL."""
+    value = value.strip()
+    drama_id = extract_drama_id(value)
+    if not drama_id:
+        return value if "tiktok.com" in value else None
+    if re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        return f"{TIKTOK_SHORT_DRAMA_URL_PREFIX}{drama_id}/1"
+    if "/shortdrama/episode/" in value:
+        return value
+    return value
+
+
+def write_drama_info(output_dir: Path, drama: DramaInfo) -> Path:
+    total = drama.total_episodes or len(drama.episodes)
+    summary = drama.description.strip() or "-"
+    info_path = output_dir / "info.txt"
+    info_path.write_text(
+        f"Title: {drama.name}\n"
+        f"Summary: {summary}\n"
+        f"Episode count: {total or '-'}\n",
+        encoding="utf-8",
+    )
+    return info_path
+
+
+def download_drama_thumbnail(url: str, output: Path) -> bool:
+    if not url:
+        return False
+    try:
+        import io
+        import urllib.request
+        from PIL import Image
+
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = response.read()
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        image.thumbnail((220, 140), Image.Resampling.LANCZOS)
+        image.save(output, format="JPEG", quality=90)
+        return output.exists() and output.stat().st_size > 0
+    except Exception:
+        return False
 
 
 def parse_episode_range(text: str, max_episodes: int = 1000) -> list[int]:
@@ -1804,16 +1872,52 @@ class DramaFinder:
         author = m.group(1) if m else ""
 
         try:
-            total = int(di.get("numVideos") or 0)
+            total = int(di.get("numVideos") or di.get("totalEpisodes") or di.get("episodeCount") or 0)
         except (ValueError, TypeError):
             total = 0
+
+        description = (
+            di.get("description")
+            or di.get("dramaDesc")
+            or di.get("desc")
+            or ""
+        )
+
+        def extract_thumbnail(obj) -> str:
+            if isinstance(obj, list):
+                for value in obj:
+                    found = extract_thumbnail(value)
+                    if found:
+                        return found
+                return ""
+            if isinstance(obj, dict):
+                for key in ("coverUrl", "coverURL", "thumbnailUrl", "posterUrl", "cover"):
+                    value = obj.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value
+                    if isinstance(value, dict):
+                        for nested_key in ("url", "urlList", "origin", "src"):
+                            nested = value.get(nested_key)
+                            if isinstance(nested, list) and nested:
+                                return str(nested[0])
+                            if isinstance(nested, str) and nested.strip():
+                                return nested
+                for value in obj.values():
+                    if isinstance(value, (dict, list)):
+                        found = extract_thumbnail(value)
+                        if found:
+                            return found
+            return ""
+
+        thumbnail_url = extract_thumbnail(di)
 
         return DramaInfo(
             drama_id=str(di.get("dramaID")),
             name=di.get("dramaName") or "TikTok Drama",
             author=author,
-            description=di.get("description", ""),
+            description=str(description),
             total_episodes=total,
+            thumbnail_url=thumbnail_url,
         )
 
 
@@ -1826,11 +1930,15 @@ class EpisodeDownloader:
 
     def __init__(self, log: Callable[[str], None], proxy: Optional[str] = None,
                  cookies_from_browser: Optional[str] = "chrome",
-                 cookie_file: Optional[str] = None):
+                 cookie_file: Optional[str] = None,
+                 cancel_event: Optional[threading.Event] = None,
+                 progress_callback: Optional[Callable[[float], None]] = None):
         self.log = log
         self.proxy = proxy
         self.cookies_from_browser = cookies_from_browser
         self.cookie_file = cookie_file
+        self.cancel_event = cancel_event
+        self.progress_callback = progress_callback
         self._yt = None
 
     @property
@@ -1842,6 +1950,8 @@ class EpisodeDownloader:
 
     def download_episode(self, episode: EpisodeInfo, output_dir: Path,
                          author: str = "") -> Optional[Path]:
+        if self.cancel_event and self.cancel_event.is_set():
+            return None
         url = f"https://www.tiktok.com/@{author}/video/{episode.video_id}" if author else ""
         if not url and not episode.download_addr:
             self.log("    [FAIL] No TikTok author or direct video URL is available")
@@ -2032,11 +2142,16 @@ class EpisodeDownloader:
                 pass
 
     def _list_formats(self, url: str) -> list[dict]:
+        def cancelled_hook(_):
+            if self.cancel_event and self.cancel_event.is_set():
+                raise RuntimeError("Download cancelled")
+
         opts = {
             "quiet": True,
             "no_warnings": True,
             "proxy": self.proxy,
             "extract_flat": False,
+            "progress_hooks": [cancelled_hook],
         }
         if self.cookie_file:
             opts["cookiefile"] = self.cookie_file
@@ -2051,6 +2166,17 @@ class EpisodeDownloader:
             return []
 
     def _download_one(self, url: str, fmt_id: str, output: Path) -> bool:
+        def cancelled_hook(_):
+            if self.cancel_event and self.cancel_event.is_set():
+                raise RuntimeError("Download cancelled")
+
+        def progress_hook(data):
+            if self.progress_callback and data.get("status") == "downloading":
+                total = data.get("total_bytes") or data.get("total_bytes_estimate")
+                downloaded = data.get("downloaded_bytes")
+                if total and downloaded is not None:
+                    self.progress_callback(min(1.0, downloaded / total))
+
         opts = {
             "quiet": True,
             "no_warnings": True,
@@ -2059,6 +2185,7 @@ class EpisodeDownloader:
             "outtmpl": str(output),
             "noprogress": True,
             "no_part": True,
+            "progress_hooks": [cancelled_hook, progress_hook],
         }
         if self.cookie_file:
             opts["cookiefile"] = self.cookie_file
@@ -2308,16 +2435,23 @@ class EpisodeDownloader:
                     return False
                 total = resp.getheader("Content-Length")
                 total_s = f" ({int(total)//1024//1024}MB)" if total else ""
+                total_bytes = int(total) if total and total.isdigit() else 0
                 self.log(f"    [DRCT] Connected, downloading{total_s}...")
 
                 with open(str(output), "wb") as f:
                     downloaded = 0
                     while True:
+                        if self.cancel_event and self.cancel_event.is_set():
+                            return False
                         chunk = resp.read(1024 * 1024)
                         if not chunk:
                             break
                         f.write(chunk)
                         downloaded += len(chunk)
+                        if total_bytes and self.progress_callback:
+                            self.progress_callback(
+                                min(1.0, downloaded / total_bytes)
+                            )
 
                 self.log(f"    [DRCT] Downloaded {downloaded//1024//1024}MB")
             return output.exists() and output.stat().st_size > 0
@@ -2356,15 +2490,17 @@ class DownloaderApp:
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.worker: Optional[threading.Thread] = None
         self.is_running = False
+        self.cancel_event = threading.Event()
+        self._thumbnail_image = None
 
         self.var_url = tk.StringVar()
         self.var_episodes = tk.StringVar(value="1-5")
-        self.var_download_mode = tk.StringVar(value="episodes")
+        self.var_download_mode = tk.StringVar(value="full")
         self.var_proxy = tk.StringVar(value=DEFAULT_PROXY)
         self.var_output = tk.StringVar(value=str(self._default_output_dir()))
 
         # Temporary GUI variables (full UI added in Task 7)
-        self.var_browser = tk.StringVar(value="Chrome")
+        self.var_browser = tk.StringVar(value="Firefox")
         self.var_cookie_source = tk.StringVar(value="auto")
         self.var_cookie_file = tk.StringVar(value="")
 
@@ -2387,16 +2523,90 @@ class DownloaderApp:
         ttk.Label(main, text=f"[*] {APP_NAME}", font=("Helvetica", 16, "bold")).pack(anchor="w")
         ttk.Label(
             main,
-            text="Paste a TikTok drama URL and episode numbers. Auto-saves to a folder named after the drama.",
+            text="Enter a drama ID or paste a drama URL. Files are saved automatically in a folder named after the drama.",
             foreground="gray",
         ).pack(anchor="w", pady=(0, 12))
+
+        self.drama_preview = ttk.LabelFrame(main, text="Drama preview")
+        self.drama_preview.pack(fill="x", pady=(0, 10))
+
+        preview_content = ttk.Frame(self.drama_preview)
+        preview_content.pack(fill="x", padx=8, pady=8)
+
+        self.thumbnail_label = tk.Label(
+            preview_content,
+            text="No thumbnail",
+            width=22,
+            height=8,
+            relief="groove",
+            foreground="#777777",
+        )
+        self.thumbnail_label.pack(side="left", padx=(0, 10))
+
+        preview_info = tk.Frame(preview_content, height=140)
+        preview_info.pack(side="left", fill="both", expand=True)
+        preview_info.pack_propagate(False)
+        self.preview_title = ttk.Label(
+            preview_info,
+            text="Title: -",
+            font=("Helvetica", 11, "bold"),
+        )
+        self.preview_title.pack(anchor="w")
+        self.preview_summary = tk.Label(
+            preview_info,
+            text="Summary: -",
+            justify="left",
+            anchor="nw",
+            wraplength=500,
+            height=4,
+            foreground="#555555",
+        )
+        self.preview_summary.pack(fill="x", pady=(4, 2))
+        self.preview_episode_count = ttk.Label(
+            preview_info,
+            text="Episode count: -",
+        )
+        self.preview_episode_count.pack(anchor="w")
+        self.preview_see_more = ttk.Button(
+            preview_info,
+            text="See more",
+            command=self._show_full_summary,
+            state="disabled",
+        )
+        self.preview_see_more.pack(anchor="w", pady=(2, 0))
 
         form = ttk.Frame(main)
         form.pack(fill="x")
         form.columnconfigure(1, weight=1)
 
-        ttk.Label(form, text="Drama URL (any episode):").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Entry(form, textvariable=self.var_url).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+        ttk.Label(form, text="Drama ID:").grid(row=0, column=0, sticky="w", pady=4)
+        url_frame = ttk.Frame(form)
+        url_frame.grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+        url_frame.columnconfigure(0, weight=1)
+        ttk.Entry(url_frame, textvariable=self.var_url).grid(row=0, column=0, sticky="ew")
+
+        preview_frame = ttk.Frame(url_frame)
+        preview_frame.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        self.preview_prefix = tk.Label(
+            preview_frame,
+            text="https://www.tiktok.com/shortdrama/episode/",
+            foreground="#666666",
+        )
+        self.preview_prefix.pack(side="left")
+        self.preview_id = tk.Label(
+            preview_frame,
+            text="xxxxxxxxxxxxxxxxxxxxxxxx",
+            foreground="#d93025",
+            font=("Helvetica", 9, "bold"),
+        )
+        self.preview_id.pack(side="left")
+        self.preview_suffix = tk.Label(
+            preview_frame,
+            text="/1",
+            foreground="#666666",
+        )
+        self.preview_suffix.pack(side="left")
+        self.var_url.trace_add("write", lambda *_: self._update_drama_preview())
 
         ttk.Label(form, text="Download:").grid(row=1, column=0, sticky="w", pady=4)
         download_frame = ttk.Frame(form)
@@ -2461,12 +2671,28 @@ class DownloaderApp:
         btn_frame.pack(fill="x", pady=10)
         self.btn_start = ttk.Button(btn_frame, text="[START] Download", command=self._start)
         self.btn_start.pack(side="left")
+        self.btn_cancel = ttk.Button(
+            btn_frame,
+            text="[X] Cancel",
+            command=self._cancel,
+            state="disabled",
+        )
+        self.btn_cancel.pack(side="left", padx=(8, 0))
         ttk.Button(btn_frame, text="Clear log", command=self._clear_log).pack(side="left", padx=(8, 0))
         self.status = ttk.Label(btn_frame, text="Ready")
         self.status.pack(side="right")
 
-        self.progress = ttk.Progressbar(main, mode="indeterminate")
-        self.progress.pack(fill="x", pady=(0, 8))
+        progress_frame = ttk.Frame(main)
+        progress_frame.pack(fill="x", pady=(0, 8))
+        self.progress = ttk.Progressbar(
+            progress_frame,
+            mode="determinate",
+            maximum=100,
+            value=0,
+        )
+        self.progress.pack(side="left", fill="x", expand=True)
+        self.progress_stage = ttk.Label(progress_frame, text="0%", width=5, anchor="e")
+        self.progress_stage.pack(side="right", padx=(8, 0))
 
         log_frame = ttk.LabelFrame(main, text="Log")
         log_frame.pack(fill="both", expand=True)
@@ -2495,6 +2721,14 @@ class DownloaderApp:
         state = "normal" if self.var_download_mode.get() == "episodes" else "disabled"
         self.episodes_entry.configure(state=state)
 
+    def _update_drama_preview(self):
+        value = self.var_url.get().strip()
+        drama_id = extract_drama_id(value)
+        if value and drama_id:
+            self.preview_id.configure(text=drama_id)
+        else:
+            self.preview_id.configure(text="xxxxxxxxxxxxxxxxxxxxxxxx")
+
     def _on_cookie_source_change(self):
         """Enable/disable cookie file browse button."""
         if self.var_cookie_source.get() == "file":
@@ -2518,6 +2752,19 @@ class DownloaderApp:
         except Exception:
             pass
 
+    def _set_progress(self, percent: float, stage: str):
+        value = max(0.0, min(100.0, percent))
+
+        def update():
+            self.progress.configure(value=value)
+            self.progress_stage.configure(text=f"{value:.0f}%")
+            self.status.configure(text=stage)
+
+        try:
+            self.root.after(0, update)
+        except Exception:
+            pass
+
     def _drain(self):
         try:
             while True:
@@ -2534,21 +2781,109 @@ class DownloaderApp:
         self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")
 
+    def _show_full_summary(self):
+        summary = getattr(self, "_preview_summary_full", "-")
+        window = self.tk.Toplevel(self.root)
+        window.title("Drama summary")
+        window.geometry("520x260")
+        window.minsize(400, 180)
+
+        text = self.scrolledtext.ScrolledText(
+            window,
+            wrap="word",
+            font=("Helvetica", 10),
+            padx=10,
+            pady=10,
+        )
+        text.pack(fill="both", expand=True, padx=10, pady=10)
+        text.insert("1.0", summary)
+        text.configure(state="disabled")
+
+    def _cancel(self):
+        if not self.is_running:
+            return
+        self.cancel_event.set()
+        self.status.configure(text="Cancelling...")
+        self.btn_cancel.configure(state="disabled")
+        self._log("[CANCEL] Cancellation request accepted")
+
+    def _show_drama_preview(self, drama):
+        def update():
+            summary = drama.description.strip() if drama.description else "-"
+            self._preview_summary_full = summary
+            total = drama.total_episodes or len(drama.episodes)
+            captured = f"{len(drama.episodes)} captured"
+            episode_text = str(total) if total else captured
+            if total and len(drama.episodes) and total != len(drama.episodes):
+                episode_text = f"{total} ({captured})"
+            self.preview_title.configure(text=f"Title: {drama.name}")
+            self.preview_summary.configure(text=f"Summary: {summary}")
+            self.preview_episode_count.configure(text=f"Episode count: {episode_text}")
+            self.preview_see_more.configure(
+                state="normal" if summary != "-" else "disabled"
+            )
+            if drama.thumbnail_url:
+                thread = threading.Thread(
+                    target=self._load_thumbnail,
+                    args=(drama.thumbnail_url,),
+                    daemon=True,
+                )
+                thread.start()
+        try:
+            self.root.after(0, update)
+        except Exception:
+            pass
+
+    def _load_thumbnail(self, url: str):
+        try:
+            import io
+            import urllib.request
+            from PIL import Image, ImageTk
+
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                data = response.read()
+
+            image = Image.open(io.BytesIO(data))
+            image.thumbnail((220, 140), Image.Resampling.LANCZOS)
+
+            def render():
+                self._thumbnail_image = ImageTk.PhotoImage(image)
+                self.thumbnail_label.configure(
+                    image=self._thumbnail_image,
+                    text="",
+                    width=image.width,
+                    height=image.height,
+                )
+            self.root.after(0, render)
+        except Exception:
+            pass
+
     def _start(self):
         if self.is_running:
             self.messagebox.showwarning("Busy", "Already running")
             return
-        url = self.var_url.get().strip()
-        if not url or "tiktok.com" not in url:
-            self.messagebox.showerror("Error", "Please paste a valid TikTok URL")
+        user_value = self.var_url.get().strip()
+        url = normalize_drama_input(user_value)
+        if not url:
+            self.messagebox.showerror(
+                "Error",
+                "Enter a valid drama ID or TikTok short-drama URL",
+            )
             return
         proxy = self.var_proxy.get().strip() or None
         download_mode = self.var_download_mode.get()
         episode_expression = self.var_episodes.get().strip()
         self.is_running = True
+        self.cancel_event.clear()
         self.btn_start.configure(state="disabled")
-        self.status.configure(text="Working ...")
-        self.progress.start()
+        self.btn_cancel.configure(state="normal")
+        self.progress.configure(value=0)
+        self.progress_stage.configure(text="0%")
+        self.status.configure(text="Starting...")
         self.worker = threading.Thread(
             target=self._work,
             args=(url, proxy, download_mode, episode_expression),
@@ -2586,8 +2921,14 @@ class DownloaderApp:
                 backend = ChromeBackend(
                     self._log, proxy=proxy, headless=True, cookie_file=cookie_file)
 
+            self._set_progress(5, "Finding drama")
             finder = DramaFinder(self._log, backend=backend)
             drama = finder.find_drama(url)
+            if self.cancel_event.is_set():
+                self._log("[CANCEL] Download cancelled")
+                return
+            self._set_progress(25, "Drama details found")
+            self._show_drama_preview(drama)
             self._log(f"[INFO] {drama.name} - {drama.total_episodes} episodes total, {len(drama.episodes)} captured")
 
             # ── Cookie auth for yt-dlp downloads ──────────────────────────
@@ -2643,13 +2984,35 @@ class DownloaderApp:
             output_root = Path(self.var_output.get())
             drama_dir = output_root / sanitize_filename(drama.name)
             drama_dir.mkdir(parents=True, exist_ok=True)
+            write_drama_info(drama_dir, drama)
+            if drama.thumbnail_url:
+                thumbnail_path = drama_dir / "thumbnail.jpg"
+                if download_drama_thumbnail(drama.thumbnail_url, thumbnail_path):
+                    self._log(f"[INFO] Thumbnail: {thumbnail_path}")
+            info_path = drama_dir / "info.txt"
+            self._log(f"[INFO] Drama info: {info_path}")
             self._log(f"[INFO] Output: {drama_dir}")
+            self._set_progress(30, "Preparing episode downloads")
 
             dl = EpisodeDownloader(self._log, proxy=proxy,
                                    cookies_from_browser=download_cookies_from_browser,
-                                   cookie_file=download_cookie_file)
+                                   cookie_file=download_cookie_file,
+                                   cancel_event=self.cancel_event)
             ok_count, fail_count = 0, 0
-            for ep in selected:
+            for episode_index, ep in enumerate(selected):
+                if self.cancel_event.is_set():
+                    self._log("[CANCEL] Download cancelled")
+                    break
+                progress_start = 30 + 65 * episode_index / len(selected)
+                progress_end = 30 + 65 * (episode_index + 1) / len(selected)
+                self._set_progress(
+                    progress_start,
+                    f"Downloading episode {episode_index + 1}/{len(selected)}",
+                )
+                dl.progress_callback = lambda fraction: self._set_progress(
+                    progress_start + (progress_end - progress_start) * fraction,
+                    f"Downloading episode {episode_index + 1}/{len(selected)}",
+                )
                 result = dl.download_episode(ep, drama_dir, drama.author)
                 if result:
                     ok_count += 1
@@ -2658,8 +3021,15 @@ class DownloaderApp:
                 else:
                     fail_count += 1
                     # Retry once with a delay for rate-limited downloads
+                    if self.cancel_event.is_set():
+                        break
                     self._log(f"    [RETRY] Ep{ep.episode_number} — waiting 5s...")
-                    time.sleep(5)
+                    for _ in range(5):
+                        if self.cancel_event.is_set():
+                            break
+                        time.sleep(1)
+                    if self.cancel_event.is_set():
+                        break
                     result = dl.download_episode(ep, drama_dir, drama.author)
                     if result:
                         ok_count += 1
@@ -2668,14 +3038,27 @@ class DownloaderApp:
                         self._log(f"  [OK] Ep{ep.episode_number}: {result.name} ({size_mb}MB)")
                     else:
                         self._log(f"  [FAIL] Ep{ep.episode_number} after retry")
+                if not self.cancel_event.is_set():
+                    self._set_progress(
+                        progress_end,
+                        f"Downloaded episode {episode_index + 1}/{len(selected)}",
+                    )
 
                 # Pause between downloads to avoid rate limiting
                 if ok_count + fail_count < len(selected):
-                    time.sleep(3)
+                    for _ in range(3):
+                        if self.cancel_event.is_set():
+                            break
+                        time.sleep(1)
 
+            if self.cancel_event.is_set():
+                self._log("[CANCEL] Download cancelled")
+                return
+            self._set_progress(97, "Finishing")
             self._log("=" * 60)
             self._log(f"[DONE] Success: {ok_count}, Failed: {fail_count}")
             self._log(f"[PATH] {drama_dir}")
+            self._set_progress(100, "Complete")
         except Exception as e:
             self._log(f"[ERROR] {e}")
             import traceback
@@ -2698,7 +3081,10 @@ class DownloaderApp:
 
     def _done(self):
         self.btn_start.configure(state="normal")
-        self.status.configure(text="Done")
+        self.btn_cancel.configure(state="disabled")
+        self.status.configure(
+            text="Cancelled" if self.cancel_event.is_set() else "Done"
+        )
         self.progress.stop()
 
     def run(self):

@@ -10,7 +10,7 @@
 - 可选择指定集数（`1-5`、`1,3,5`、`1-3,7,9-12`）或下载整部短剧
 - 每集保存到以剧名命名的文件夹中
 - 两步音频合并，修复 TikTok 的 hevc 无声视频问题
-- **浏览器支持**：Chrome（默认）或 Firefox — 在界面中选择
+- **浏览器支持**：Firefox（默认）或 Chrome — 在界面中选择
 - **Cookie 文件模式**（Chrome）：使用 Netscape 格式的 cookies.txt 文件，代替自动从浏览器提取
 - 通过 Headless 浏览器拦截 API（TikTok 短剧集数列表接口需要浏览器生成的 X-Bogus 签名）
 - 跨平台：通过 GitHub Actions 自动构建 Windows（.exe）和 macOS（.app）
@@ -86,21 +86,25 @@ PyInstaller 的 `--onefile` 模式将 Python 解释器和所有依赖打包成�
 
 ### 浏览器选择
 
-1. **Chrome**（默认）：自动使用你 Chrome 的 TikTok 登录态
+1. **Firefox**（默认）：自动使用 Firefox 的 TikTok 登录态，需要安装 Firefox。
+   - Firefox 暂不支持 cookie 文件模式。
+
+2. **Chrome**：自动使用你 Chrome 的 TikTok 登录态
    - **自动提取**：从 Chrome profile 读取 cookies（默认，推荐）
    - **使用 cookie 文件**：提供一个 `cookies.txt`（Netscape 格式）文件 — yt-dlp 和 Selenium 都使用它
-
-2. **Firefox**：使用你 Firefox 的 TikTok 登录态。需要已安装 Firefox。
-   - Firefox 暂不支持 cookie 文件模式。
 
 ### 步骤
 
 1. 打开 Chrome 或 Firefox，登录 TikTok（登录态会共享给本工具）
 2. 运行 `TikTokDramaDownloader.exe`（Windows）或 `TikTokDramaDownloader.app`（macOS）
-3. 在界面中选择浏览器和 cookie 来源
-4. 粘贴 TikTok 短剧链接，例如：
+3. 默认选择 Firefox 和下载整部短剧；如有需要，可在界面中修改
+4. 只需输入短剧 ID，或粘贴完整短剧链接：
    ```
-   https://www.tiktok.com/@drama_account/video/7123456789012345678?lang=en
+   xxxxxxxxxxxxxxxxxxxxxxxx
+   ```
+   同时兼容：
+   ```
+   https://www.tiktok.com/shortdrama/episode/xxxxxxxxxxxxxxxxxxxxxxxx/1
    ```
 4. 选择**指定集数**或**整部短剧**。指定集数时可填写：
    - `1-5` — 下载第 1 到第 5 集
