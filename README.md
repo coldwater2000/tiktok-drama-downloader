@@ -7,7 +7,7 @@ GUI app for Windows / macOS / Linux. Paste a TikTok short-drama URL + episode nu
 ## Features
 
 - Auto-detects the whole drama from any single episode URL
-- Lets you pick episodes via simple expressions (`1-5`, `1,3,5`, `1-3,7,9-12`, `all`)
+- Choose selected episodes (`1-5`, `1,3,5`, `1-3,7,9-12`) or download the full drama
 - Each episode saved into a folder named after the drama
 - Two-step audio merge to fix TikTok's hevc-silent-video bug
 - **Browser support**: Chrome (default) or Firefox — choose in the GUI
@@ -102,11 +102,10 @@ PyInstaller `--onefile` bundles Python + all imports into a single file that ext
    ```
    https://www.tiktok.com/@drama_account/video/7123456789012345678?lang=en
    ```
-4. Episode field examples:
+4. Choose **Selected episodes** or **Full drama**. For selected episodes, examples:
    - `1-5` — first through fifth
    - `1,3,5` — first, third, fifth
    - `1-3,7,9-12` — mixed ranges and singles
-   - `all` — every episode
 5. Leave the proxy as `http://127.0.0.1:7890` if you're in China. Set blank elsewhere.
 6. Pick an output folder.
 7. Click **Download**. A folder named after the drama appears, with one MP4 per episode.

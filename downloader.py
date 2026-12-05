@@ -226,6 +226,18 @@ def parse_episode_range(text: str, max_episodes: int = 1000) -> list[int]:
     return sorted(episodes)
 
 
+def requested_episode_numbers(
+    drama: DramaInfo, mode: str, episode_expression: str
+) -> list[int]:
+    if mode == "full":
+        return sorted({episode.episode_number for episode in drama.episodes})
+    if mode == "episodes":
+        return parse_episode_range(
+            episode_expression, drama.total_episodes or 1000
+        )
+    raise ValueError(f"Unknown episode download mode: {mode}")
+
+
 def parse_netscape_cookies(text: str) -> list[dict]:
     """Parse Netscape cookies.txt format into Selenium add_cookie dicts.
 
@@ -2347,6 +2359,7 @@ class DownloaderApp:
 
         self.var_url = tk.StringVar()
         self.var_episodes = tk.StringVar(value="1-5")
+        self.var_download_mode = tk.StringVar(value="episodes")
         self.var_proxy = tk.StringVar(value=DEFAULT_PROXY)
         self.var_output = tk.StringVar(value=str(self._default_output_dir()))
 
@@ -2385,32 +2398,49 @@ class DownloaderApp:
         ttk.Label(form, text="Drama URL (any episode):").grid(row=0, column=0, sticky="w", pady=4)
         ttk.Entry(form, textvariable=self.var_url).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
 
-        ttk.Label(form, text="Episodes (e.g. 1-5 or 1,3,5):").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(form, textvariable=self.var_episodes).grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
+        ttk.Label(form, text="Download:").grid(row=1, column=0, sticky="w", pady=4)
+        download_frame = ttk.Frame(form)
+        download_frame.grid(row=1, column=1, sticky="w", pady=4, padx=(8, 0))
+        ttk.Radiobutton(
+            download_frame, text="Selected episodes",
+            variable=self.var_download_mode, value="episodes",
+            command=self._on_download_mode_change,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            download_frame, text="Full drama",
+            variable=self.var_download_mode, value="full",
+            command=self._on_download_mode_change,
+        ).pack(side="left", padx=(8, 0))
 
-        ttk.Label(form, text="Proxy (empty to disable):").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(form, textvariable=self.var_proxy).grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
+        ttk.Label(form, text="Episode numbers (e.g. 1-5 or 1,3,5):").grid(
+            row=2, column=0, sticky="w", pady=4
+        )
+        self.episodes_entry = ttk.Entry(form, textvariable=self.var_episodes)
+        self.episodes_entry.grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
 
-        ttk.Label(form, text="Output folder:").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Label(form, text="Proxy (empty to disable):").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.var_proxy).grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        ttk.Label(form, text="Output folder:").grid(row=4, column=0, sticky="w", pady=4)
         out_frame = ttk.Frame(form)
-        out_frame.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+        out_frame.grid(row=4, column=1, sticky="ew", pady=4, padx=(8, 0))
         out_frame.columnconfigure(0, weight=1)
         ttk.Entry(out_frame, textvariable=self.var_output).grid(row=0, column=0, sticky="ew")
         ttk.Button(out_frame, text="Browse...", command=self._browse_output).grid(row=0, column=1, padx=(4, 0))
 
-        # Browser selection (row=4)
-        ttk.Label(form, text="Browser:").grid(row=4, column=0, sticky="w", pady=4)
+        # Browser selection (row=5)
+        ttk.Label(form, text="Browser:").grid(row=5, column=0, sticky="w", pady=4)
         browser_frame = ttk.Frame(form)
-        browser_frame.grid(row=4, column=1, sticky="w", pady=4, padx=(8, 0))
+        browser_frame.grid(row=5, column=1, sticky="w", pady=4, padx=(8, 0))
         ttk.Radiobutton(browser_frame, text="Chrome", variable=self.var_browser,
                         value="Chrome", command=self._on_browser_change).pack(side="left")
         ttk.Radiobutton(browser_frame, text="Firefox", variable=self.var_browser,
                         value="Firefox", command=self._on_browser_change).pack(side="left", padx=(8, 0))
 
-        # Cookie source (row=5) -- Chrome only
-        ttk.Label(form, text="Cookie source:").grid(row=5, column=0, sticky="w", pady=4)
+        # Cookie source (row=6) -- Chrome only
+        ttk.Label(form, text="Cookie source:").grid(row=6, column=0, sticky="w", pady=4)
         cookie_frame = ttk.Frame(form)
-        cookie_frame.grid(row=5, column=1, sticky="ew", pady=4, padx=(8, 0))
+        cookie_frame.grid(row=6, column=1, sticky="ew", pady=4, padx=(8, 0))
         cookie_frame.columnconfigure(0, weight=1)
         self.cookie_inner = ttk.Frame(cookie_frame)
         self.cookie_inner.grid(row=0, column=0, sticky="w")
@@ -2425,6 +2455,7 @@ class DownloaderApp:
         self.cookie_file_label = ttk.Label(cookie_frame, textvariable=self.var_cookie_file,
                                            foreground="gray")
         self.cookie_file_label.grid(row=0, column=2, padx=(4, 0), sticky="w")
+        self._on_download_mode_change()
 
         btn_frame = ttk.Frame(main)
         btn_frame.pack(fill="x", pady=10)
@@ -2459,6 +2490,10 @@ class DownloaderApp:
             self.cookie_inner.grid_remove()
             self.cookie_file_btn.grid_remove()
             self.cookie_file_label.grid_remove()
+
+    def _on_download_mode_change(self):
+        state = "normal" if self.var_download_mode.get() == "episodes" else "disabled"
+        self.episodes_entry.configure(state=state)
 
     def _on_cookie_source_change(self):
         """Enable/disable cookie file browse button."""
@@ -2508,14 +2543,23 @@ class DownloaderApp:
             self.messagebox.showerror("Error", "Please paste a valid TikTok URL")
             return
         proxy = self.var_proxy.get().strip() or None
+        download_mode = self.var_download_mode.get()
+        episode_expression = self.var_episodes.get().strip()
         self.is_running = True
         self.btn_start.configure(state="disabled")
         self.status.configure(text="Working ...")
         self.progress.start()
-        self.worker = threading.Thread(target=self._work, args=(url, proxy), daemon=True)
+        self.worker = threading.Thread(
+            target=self._work,
+            args=(url, proxy, download_mode, episode_expression),
+            daemon=True,
+        )
         self.worker.start()
 
-    def _work(self, url: str, proxy: Optional[str]):
+    def _work(
+        self, url: str, proxy: Optional[str], download_mode: str,
+        episode_expression: str,
+    ):
         try:
             finder = None
             download_cookie_file = None
@@ -2577,11 +2621,16 @@ class DownloaderApp:
                 download_cookie_file = finder.cookie_file
                 self._log(f"[INFO] Download auth: session export (fallback)")
 
-            ep_nums = parse_episode_range(self.var_episodes.get(), drama.total_episodes or 1000)
+            ep_nums = requested_episode_numbers(
+                drama, download_mode, episode_expression
+            )
             if not ep_nums:
                 self._log("[FAIL] Invalid episode range")
                 return
-            self._log(f"[INFO] Requested: {ep_nums}")
+            if download_mode == "full":
+                self._log(f"[INFO] Requested: full drama ({len(ep_nums)} captured episodes)")
+            else:
+                self._log(f"[INFO] Requested: {ep_nums}")
 
             selected = drama.get_episodes(ep_nums)
             missing = sorted(set(ep_nums) - {e.episode_number for e in selected})
