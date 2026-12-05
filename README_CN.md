@@ -141,8 +141,10 @@ GUI -> Selenium 启动 Chrome（复用 Chrome 的 TikTok 登录态）
 |------|---------|
 | "无法从页面提取 dramaID" | 在 Chrome 中登录 TikTok（需要登录态），然后重试 |
 | "No episodes captured" | 某些 TikTok 变体会拦截 Headless。将代码中 `headless=False` |
+| Firefox 提示 `proxyConnectFailure` | 清空 downloader 的 Proxy 栏以禁用已保存的代理，或启动代理服务并确认端口正确 |
 | 所有下载都报认证错误 | Chrome cookies 过期 — 重新登录并关闭所有 Chrome 窗口 |
 | 找不到 `ffmpeg` / `ffprobe` | 安装 ffmpeg（Windows: 加入 PATH / macOS: `brew install ffmpeg`） |
+| Firefox 启动时提示 GitHub API 速率限制 | 等 GitHub 限流重置后重试，或安装 `geckodriver` 并将其加入 `PATH`。Firefox 版本不变时，驱动缓存会保留一年。 |
 | `.exe` / `.app` 启动慢 | 正常现象 — `--onefile` 每次启动都会解压到临时目录。去掉 `--onefile` 可秒开 |
 | 首次启动下载 ChromeDriver 失败 | 首次运行需要联网。下载后会缓存。也可直接用 Python 源码运行 |
 | macOS 提示 "TikTokDramaDownloader.app 已损坏" | 这是 Gatekeeper 隔离策略。运行：`xattr -cr /path/to/TikTokDramaDownloader.app` |

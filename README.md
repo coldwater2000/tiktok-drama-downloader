@@ -141,8 +141,10 @@ If headless gives you trouble (some TikTok variants block headless), edit `downl
 |---------|-----|
 | "无法从页面提取 dramaID" | Log in to TikTok in Chrome (session is needed), then retry |
 | "No episodes captured" | Some TikTok variants block headless. Set `headless=False` in code |
+| Firefox shows `proxyConnectFailure` | Clear the Proxy field to disable a saved Firefox proxy, or start the proxy service and verify its port |
 | All downloads fail with auth errors | Chrome cookies stale — log in again and close all Chrome windows |
 | `ffmpeg` / `ffprobe` not found | Install ffmpeg (Windows: add to PATH / macOS: `brew install ffmpeg`) |
+| Firefox launch fails with a GitHub API rate-limit error | Retry after GitHub's rate-limit reset, or install `geckodriver` and add it to `PATH`. Cached Firefox drivers are reused for up to a year when the Firefox version is unchanged. |
 | `.exe` / `.app` launch is slow | Normal — `--onefile` extracts to temp folder each launch. Drop `--onefile` for instant launch |
 | ChromeDriver download fails on first launch | The app needs internet on first run. After that it's cached. Alternatively, run as Python script |
 | macOS: "TikTokDramaDownloader.app is damaged" | This is Gatekeeper quarantine. Run: `xattr -cr /path/to/TikTokDramaDownloader.app` |

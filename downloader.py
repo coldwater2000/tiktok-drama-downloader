@@ -28,7 +28,7 @@ from typing import Callable, Optional
 APP_NAME = "TikTok Drama Downloader"
 APP_VERSION = "1.2.0"
 
-DEFAULT_PROXY = "http://127.0.0.1:7890"  # ClashX default; set to "" to disable
+DEFAULT_PROXY = ""
 
 # Extra PATH entries to search for ffmpeg / yt-dlp
 EXTRA_PATHS = {
@@ -807,6 +807,9 @@ class FirefoxBackend(BrowserBackend):
                 opts.set_preference("network.proxy.http_port", p.port or 0)
                 opts.set_preference("network.proxy.ssl", p.hostname or "")
                 opts.set_preference("network.proxy.ssl_port", p.port or 0)
+        else:
+            # Override proxy settings persisted in a reused Firefox profile.
+            opts.set_preference("network.proxy.type", 0)
 
         # NOTE: WebExtension is loaded via driver.install_addon() in launch(),
         # NOT via opts.add_extension() (which doesn't exist in Selenium 4).
@@ -828,8 +831,16 @@ class FirefoxBackend(BrowserBackend):
             return None
 
     def _get_driver_path(self):
+        installed_driver = shutil.which("geckodriver")
+        if installed_driver:
+            return installed_driver
+
+        from webdriver_manager.core.driver_cache import DriverCacheManager
         from webdriver_manager.firefox import GeckoDriverManager
-        return GeckoDriverManager().install()
+        # webdriver-manager otherwise expires cached drivers after one day and
+        # queries the GitHub Releases API again, even when the browser is unchanged.
+        cache = DriverCacheManager(valid_range=365)
+        return GeckoDriverManager(cache_manager=cache).install()
 
     def launch(self):
         from selenium import webdriver
@@ -1027,7 +1038,9 @@ class DramaFinder:
         self.log(f"[*] Launching {self.backend.get_browser_name()} ...")
 
         last_err = None
+        attempts = 0
         for attempt in range(3):
+            attempts = attempt + 1
             try:
                 driver = self.backend.launch()
                 try:
@@ -1044,16 +1057,45 @@ class DramaFinder:
                         pass
             except Exception as e:
                 last_err = e
+                if "API rate limit exceeded" in str(e):
+                    self.log("    [ERROR] GitHub API rate limit reached; stopping retries.")
+                    break
+                if "proxyConnectFailure" in str(e):
+                    self.log("    [ERROR] Firefox could not connect to the configured proxy; stopping retries.")
+                    break
+                if "Failed to extract dramaID" in str(e):
+                    self.log("    [ERROR] Drama metadata was not present in the page; stopping retries.")
+                    break
                 self.log(f"    [Retry {attempt+1}/3] {str(e)[:80]}")
                 time.sleep(2)
 
+        if "API rate limit exceeded" in str(last_err):
+            fixes = (
+                "GitHub has rate-limited geckodriver downloads. Retry after the reset, "
+                "or install geckodriver and add it to PATH."
+            )
+        elif "proxyConnectFailure" in str(last_err):
+            fixes = (
+                "Firefox could not connect to the configured proxy. Clear the Proxy field "
+                "to connect directly, or check that the proxy service and port are running."
+            )
+        elif "Failed to extract dramaID" in str(last_err):
+            fixes = (
+                "The page loaded but TikTok drama metadata was not found. Open this URL in "
+                "Firefox and confirm it shows the episode page while logged in. If it does, "
+                "the page's embedded data format may have changed."
+            )
+        else:
+            fixes = (
+                "Try these fixes:\n"
+                "  1. Close all browser windows and retry\n"
+                "  2. Make sure the browser is installed\n"
+                "  3. Check your proxy settings"
+            )
         raise RuntimeError(
-            f"Failed to launch {self.backend.get_browser_name()} after 3 attempts.\n"
+            f"Failed to launch {self.backend.get_browser_name()} after {attempts} attempts.\n"
             f"Last error: {last_err}\n\n"
-            f"Try these fixes:\n"
-            f"  1. Close all browser windows and retry\n"
-            f"  2. Make sure the browser is installed\n"
-            f"  3. Check your proxy settings"
+            f"{fixes}"
         )
 
     def _impl(self, driver, video_url: str) -> DramaInfo:
@@ -1082,15 +1124,6 @@ class DramaFinder:
         html = driver.page_source
         data = self._extract_universal_data(html)
         drama = self._parse_drama_info(data, video_url)
-        if not drama:
-            raise RuntimeError(
-                "Failed to extract dramaID. Make sure the URL is correct and "
-                "you are logged into TikTok."
-            )
-
-        self.log(f"[OK] Drama detected: {drama.name}")
-        self.log(f"    dramaID: {drama.drama_id}  author: @{drama.author}")
-        self.log(f"    Total episodes: {drama.total_episodes}")
 
         # 1.5) Dump performance.getEntries() — shows ALL network activity
         # regardless of whether our hook intercepted it.
@@ -1163,11 +1196,46 @@ class DramaFinder:
             try:
                 api = json.loads(body)
                 if isinstance(api, dict):
+                    if not drama:
+                        drama = self._parse_drama_info(api, video_url)
                     il = api.get("itemList") or api.get("aweme_list") or []
                     if isinstance(il, list):
                         items.extend(il)
             except json.JSONDecodeError:
                 continue
+
+        if not drama:
+            self.log(
+                f"    [diag] Page title: {driver.title!r}; "
+                f"loaded URL: {driver.current_url}"
+            )
+            self.log(
+                f"    [diag] Page source: {len(html)} characters; "
+                f"universal-data marker: "
+                f"{'__UNIVERSAL_DATA_FOR_REHYDRATION__' in html}"
+            )
+            response_shapes = []
+            for body in bodies[:5]:
+                try:
+                    response = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(response, dict):
+                    shape = f"root={','.join(sorted(response.keys())[:12])}"
+                    response_items = response.get("itemList") or response.get("aweme_list")
+                    if isinstance(response_items, list) and response_items:
+                        first = response_items[0]
+                        if isinstance(first, dict):
+                            shape += f"; first_item={','.join(sorted(first.keys())[:12])}"
+                    response_shapes.append(shape)
+            self.log(f"    [diag] Captured API response shapes: {response_shapes}")
+            raise RuntimeError(
+                "Failed to extract dramaID from the page or captured API responses."
+            )
+
+        self.log(f"[OK] Drama detected: {drama.name}")
+        self.log(f"    dramaID: {drama.drama_id}  author: @{drama.author}")
+        self.log(f"    Total episodes: {drama.total_episodes}")
 
         # 3) FALLBACK A: Extract episodes from page's embedded JSON
         # TikTok may include the first page of episodes in the page's
@@ -1222,6 +1290,22 @@ class DramaFinder:
         for it in unique:
             di = it.get("dramaInfo") or {}
             vid_obj = it.get("video") or {}
+            if not drama.author:
+                author_data = (
+                    it.get("author")
+                    or it.get("authorInfo")
+                    or it.get("author_info")
+                    or {}
+                )
+                if isinstance(author_data, str):
+                    drama.author = author_data
+                elif isinstance(author_data, dict):
+                    drama.author = str(
+                        author_data.get("uniqueId")
+                        or author_data.get("unique_id")
+                        or author_data.get("username")
+                        or ""
+                    )
             drama.episodes.append(EpisodeInfo(
                 video_id=str(it.get("id")),
                 episode_number=int(di.get("episodeNumber") or 0) or (len(drama.episodes) + 1),
@@ -1628,57 +1712,59 @@ class DramaFinder:
         assignments like `window.__INITIAL_STATE__ = {...}` and
         `self.__pace_f.push([..., {...}])`.
         """
+        candidates = []
+
+        def add_candidate(raw: str) -> None:
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                return
+            if isinstance(data, dict) and data:
+                candidates.append(data)
+
+        def has_drama_info(obj) -> bool:
+            if isinstance(obj, dict):
+                info = obj.get("dramaInfo")
+                if isinstance(info, dict) and info.get("dramaID") is not None:
+                    return True
+                return any(has_drama_info(value) for value in obj.values())
+            if isinstance(obj, list):
+                return any(has_drama_info(value) for value in obj)
+            return False
+
         # Pattern 1: __UNIVERSAL_DATA_FOR_REHYDRATION__ (most common)
-        m = re.search(
+        for m in re.finditer(
             r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
             html, re.S,
-        )
-        if m:
-            try:
-                return json.loads(m.group(1))
-            except json.JSONDecodeError:
-                pass
+        ):
+            add_candidate(m.group(1))
 
         # Pattern 2: SIGI_STATE
-        m = re.search(r'<script id="SIGI_STATE"[^>]*>(.*?)</script>', html, re.S)
-        if m:
-            try:
-                return json.loads(m.group(1))
-            except json.JSONDecodeError:
-                pass
+        for m in re.finditer(r'<script id="SIGI_STATE"[^>]*>(.*?)</script>', html, re.S):
+            add_candidate(m.group(1))
 
         # Pattern 3: Any script with type="application/json"
         for m in re.finditer(
             r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', html, re.S
         ):
-            try:
-                data = json.loads(m.group(1))
-                if isinstance(data, dict) and data:
-                    return data
-            except json.JSONDecodeError:
-                continue
+            add_candidate(m.group(1))
 
         # Pattern 4: window.__INITIAL_STATE__ = {...};
-        m = re.search(r'window\.__INITIAL_STATE__\s*=\s*({.*?});', html, re.S)
-        if m:
-            try:
-                return json.loads(m.group(1))
-            except json.JSONDecodeError:
-                pass
+        for m in re.finditer(r'window\.__INITIAL_STATE__\s*=\s*({.*?});', html, re.S):
+            add_candidate(m.group(1))
 
         # Pattern 5: self.__pace_f.push([..., {...}]) — TikTok's SSR data
         for m in re.finditer(
             r'self\.__pace_f\s*\.\s*push\s*\(\s*\[.*?(\{[^]]*?\})\s*\]\s*\)',
             html, re.S,
         ):
-            try:
-                data = json.loads(m.group(1))
-                if isinstance(data, dict) and data:
-                    return data
-            except json.JSONDecodeError:
-                continue
+            add_candidate(m.group(1))
 
-        return {}
+        for candidate in candidates:
+            if has_drama_info(candidate):
+                return candidate
+
+        return {"embedded_data": candidates} if candidates else {}
 
     def _parse_drama_info(self, data: dict, video_url: str) -> Optional[DramaInfo]:
         def walk(obj) -> Optional[dict]:
@@ -1744,11 +1830,13 @@ class EpisodeDownloader:
 
     def download_episode(self, episode: EpisodeInfo, output_dir: Path,
                          author: str = "") -> Optional[Path]:
-        if not author:
-            self.log("    [WARN] No author; downloads may fail")
+        url = f"https://www.tiktok.com/@{author}/video/{episode.video_id}" if author else ""
+        if not url and not episode.download_addr:
+            self.log("    [FAIL] No TikTok author or direct video URL is available")
             return None
 
-        url = f"https://www.tiktok.com/@{author}/video/{episode.video_id}"
+        if not url:
+            self.log("    [WARN] No author; skipping yt-dlp and using the direct CDN URL")
         output_dir.mkdir(parents=True, exist_ok=True)
         tmpdir = output_dir / ".tmp"
         tmpdir.mkdir(exist_ok=True)
@@ -1758,20 +1846,23 @@ class EpisodeDownloader:
 
             # Retry loop: TikTok sometimes rate-limits individual video access
             # (status code 203009). Back off and retry a few times.
-            for dl_attempt in range(3):
-                formats = self._list_formats(url)
-                if formats:
-                    break
-                if dl_attempt < 2:
-                    wait = (dl_attempt + 1) * 4
-                    self.log(f"    [RETRY] format-list failed, waiting {wait}s...")
-                    time.sleep(wait)
+            formats = []
+            if url:
+                for dl_attempt in range(3):
+                    formats = self._list_formats(url)
+                    if formats:
+                        break
+                    if dl_attempt < 2:
+                        wait = (dl_attempt + 1) * 4
+                        self.log(f"    [RETRY] format-list failed, waiting {wait}s...")
+                        time.sleep(wait)
             if not formats:
                 # ── FALLBACK: Direct CDN download ──
                 # CDN downloadAddr videos are h264+AAC (verified); audio is
                 # always included. Only warn if ffprobe explicitly says no audio.
                 if episode.download_addr:
-                    self.log("    [FALLBACK] yt-dlp blocked, trying direct CDN URL...")
+                    if url:
+                        self.log("    [FALLBACK] yt-dlp blocked, trying direct CDN URL...")
                     video_tmp = tmpdir / f"{episode.video_id}_direct.mp4"
                     if self._download_direct(episode.download_addr, video_tmp):
                         probe = self._probe_audio(video_tmp)
